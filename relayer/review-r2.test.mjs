@@ -42,6 +42,9 @@ const baseEnv = {
   EVM_START_BLOCK: '0',
   STATE_FILE: path.join(dir, 'state.json'),
   RELEASE_CMD: shim,
+  OPERATOR_INDEX: '0',
+  VAULT_OPERATORS: ['a1', 'b2', 'c3'].map((b) => encodeBbcAddress('bbc', b.repeat(32))).join(','),
+  OPERATOR_BBC_ADDRESS: encodeBbcAddress('bbc', 'a1'.repeat(32)),
   BBC_MIN_CONFIRMATIONS: '120',
 };
 Object.assign(process.env, baseEnv);

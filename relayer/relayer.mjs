@@ -80,7 +80,14 @@ function boundedIntEnv(name, fallback, min, max) {
   return n;
 }
 const STAGGER_BLOCKS = boundedIntEnv('STAGGER_BLOCKS', 3, 0, 5);
-const OPERATOR_INDEX = boundedIntEnv('OPERATOR_INDEX', 0, 0, 2);
+// Required for every relayer, including claims-only mode: there is no default operator index.
+if (env.OPERATOR_INDEX === undefined || env.OPERATOR_INDEX === '') {
+  throw new Error('missing env OPERATOR_INDEX (required, 0, 1 or 2)');
+}
+if (!/^[012]$/.test(env.OPERATOR_INDEX)) {
+  throw new Error('OPERATOR_INDEX must be 0, 1 or 2');
+}
+const OPERATOR_INDEX = Number(env.OPERATOR_INDEX);
 
 // Release states (H-1). Only `confirmed` and `final_already_released` are done.
 export const RELEASE_STATES = ['pending', 'sent', 'confirmed', 'failed_retryable', 'final_already_released'];
@@ -99,6 +106,35 @@ if (decodedVault.hex !== VAULT_HEX) {
 // BR1-6: the VAULT prefix must match the configured BBC network.
 if (decodedVault.hrp !== EXPECTED_HRP) {
   throw new Error('VAULT prefix ' + decodedVault.hrp + ' does not match BBC_CHAIN_ID ' + BBC_CHAIN_ID + ' (expected ' + EXPECTED_HRP + '1...)');
+}
+
+// Round 5: the vault exports no operator-list view, and the relayer only knows a RELEASE_CMD
+// wrapper path. Verify against public pinned configuration instead, without reading BBC keystores.
+function operatorBbcAddress(name, value) {
+  if (!value) throw new Error('missing env ' + name);
+  let d;
+  try {
+    if (value !== value.trim()) throw new Error('whitespace');
+    d = decodeBbcAddress(value);
+  } catch (e) {
+    throw new Error(name + ': invalid BBC address: ' + e.message);
+  }
+  if (d.hrp !== EXPECTED_HRP) throw new Error(name + ' does not match BBC_CHAIN_ID ' + BBC_CHAIN_ID);
+  if (/^0x0{64}$/.test(d.hex)) throw new Error(name + ' must not be the zero address');
+  return d.hex;
+}
+if (!env.VAULT_OPERATORS) throw new Error('missing env VAULT_OPERATORS');
+const vaultOperators = env.VAULT_OPERATORS.split(',').map((a) => operatorBbcAddress('VAULT_OPERATORS', a));
+if (vaultOperators.length !== 3 || new Set(vaultOperators).size !== 3) {
+  throw new Error('VAULT_OPERATORS must contain three distinct BBC addresses in vault order');
+}
+const operatorBbc = operatorBbcAddress('OPERATOR_BBC_ADDRESS', env.OPERATOR_BBC_ADDRESS);
+const actualOperatorIndex = vaultOperators.indexOf(operatorBbc);
+if (actualOperatorIndex < 0) {
+  throw new Error('OPERATOR_BBC_ADDRESS is not in VAULT_OPERATORS');
+}
+if (actualOperatorIndex !== OPERATOR_INDEX) {
+  throw new Error('OPERATOR_INDEX ' + OPERATOR_INDEX + ' does not match OPERATOR_BBC_ADDRESS position ' + actualOperatorIndex + ' in VAULT_OPERATORS');
 }
 
 // M-3: Prefer encrypted V3 keystore with 0600 permission check; fallback to OPERATOR_KEY for tests.

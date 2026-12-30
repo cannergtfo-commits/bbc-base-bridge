@@ -8,6 +8,10 @@ import { encodeBbcAddress, decodeBbcAddress } from './bech32m.mjs';
 
 const VAULT_HEX = '0x' + 'ab'.repeat(32);
 const VAULT = encodeBbcAddress('bbc', VAULT_HEX);
+const testOperators = (hrp) => ['a1', 'b2', 'c3'].map((b) => encodeBbcAddress(hrp, b.repeat(32)));
+process.env.OPERATOR_INDEX = '0';
+process.env.VAULT_OPERATORS = testOperators('bbc').join(',');
+process.env.OPERATOR_BBC_ADDRESS = testOperators('bbc')[0];
 
 process.env.BBC_RPC = 'http://bbc.invalid/rpc';
 process.env.BBC_CHAIN_ID = '3149922305';
@@ -660,7 +664,11 @@ test('BR1-6: VAULT prefix must match BBC_CHAIN_ID', () => {
   assert.equal(r.ok, false);
   assert.match(r.err, /does not match BBC_CHAIN_ID/);
   const rbbc = encodeBbcAddress('rbbc', VAULT_HEX);
-  assert.equal(startup({ VAULT: rbbc, BBC_CHAIN_ID: '3149922307' }).ok, true);
+  assert.equal(startup({
+    VAULT: rbbc, BBC_CHAIN_ID: '3149922307',
+    VAULT_OPERATORS: testOperators('rbbc').join(','),
+    OPERATOR_BBC_ADDRESS: testOperators('rbbc')[0],
+  }).ok, true);
 });
 
 test('BR1-5: a malformed log mid-range leaves no earlier signatures in state.claims', async () => {

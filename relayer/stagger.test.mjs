@@ -120,6 +120,9 @@ function run(ctx, { index, stagger, steps, chain = {}, state }) {
     R5_STEPS: JSON.stringify(steps),
     R5_RELAYER: path.join(here, 'relayer.mjs'),
   };
+  const operators = ['a1', 'b2', 'c3'].map((b) => encodeBbcAddress('bbc', b.repeat(32)));
+  env.VAULT_OPERATORS = operators.join(',');
+  env.OPERATOR_BBC_ADDRESS = operators[['0', '1', '2'].includes(String(index)) ? Number(index) : 0];
   if (index !== undefined) env.OPERATOR_INDEX = String(index);
   if (stagger !== undefined) env.STAGGER_BLOCKS = String(stagger);
   const res = spawnSync(process.execPath, [path.join(ctx.dir, 'driver.mjs')], { env, encoding: 'utf8', timeout: 30000 });
@@ -158,7 +161,9 @@ test('R5: STAGGER_BLOCKS is configurable and bounded 0-5; OPERATOR_INDEX bounded
     assert.equal(ok(run(ctx, { index: 2, stagger: 5, steps, state: 's5' }))[1].signerCalls, 0);
     assert.equal(ok(run(ctx, { index: 2, stagger: 5, steps: [{ submit: true }], chain: { best: 1009 }, state: 's5' }))[0].signerCalls, 0);
     assert.equal(ok(run(ctx, { index: 2, stagger: 5, steps: [{ submit: true }], chain: { best: 1010 }, state: 's5' }))[0].signerCalls, 1);
-    assert.equal(ok(run(ctx, { steps, state: 'dflt' }))[1].signerCalls, 1, 'unset OPERATOR_INDEX behaves as index 0');
+    const missing = run(ctx, { steps, state: 'dflt' });
+    assert.notEqual(missing.res.status, 0, 'unset OPERATOR_INDEX refuses to start');
+    assert.match(missing.res.stderr, /missing env OPERATOR_INDEX/);
     for (const bad of [{ stagger: 6 }, { stagger: -1 }, { stagger: 'x' }, { stagger: '2.5' }, { index: 3 }, { index: 'a' }]) {
       const r = run(ctx, { index: 1, steps, state: 'bad', ...bad });
       assert.notEqual(r.res.status, 0, JSON.stringify(bad));

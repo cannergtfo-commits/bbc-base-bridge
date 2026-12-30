@@ -38,6 +38,9 @@ async function start(t, overrides = {}) {
     START_HEIGHT: '0',
     OPERATOR_KEY: '0x' + '01'.repeat(32), // throwaway test key
     ALLOW_PLAINTEXT_OPERATOR_KEY: '1',
+    OPERATOR_INDEX: '0',
+    VAULT_OPERATORS: ['a1', 'b2', 'c3'].map((b) => encodeBbcAddress('rbbc', b.repeat(32))).join(','),
+    OPERATOR_BBC_ADDRESS: encodeBbcAddress('rbbc', 'a1'.repeat(32)),
     SUBMIT_CLAIMS: '0',
     ENABLE_RELEASE_CMD: '0',
     STATE_FILE: path.join(dir, 'state.json'),

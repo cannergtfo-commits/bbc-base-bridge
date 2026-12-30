@@ -122,3 +122,14 @@ WantedBy=multi-user.target
 3. **Cap usage:** Alert when `mintedOnDay[today]` exceeds 50% of `DAILY_MINT_LIMIT` (500 BBC).
 4. **Stalled relayer / missing logs:** Alert if `scannedBbc` or `scannedEvm` does not advance for > 15 min, or on any `unavailable_blocks` error.
 5. **Submitter gas floor:** Alert if submitter ETH balance on Base drops below `0.01 ETH` (when `SUBMIT_CLAIMS=1`).
+
+## Required release stagger configuration (round 5)
+
+Every relayer, including one running with releases off, requires these settings and refuses to start if any is missing or inconsistent:
+- OPERATOR_INDEX: 0, 1 or 2.
+- VAULT_OPERATORS: the three public BBC addresses, comma-separated, in the exact order of OPERATORS compiled into the deployed vault.
+- OPERATOR_BBC_ADDRESS: the public BBC address corresponding to the BBC keystore used by this relayer's release wrapper.
+
+The relayer decodes and validates these addresses and requires OPERATOR_BBC_ADDRESS to be at position OPERATOR_INDEX in VAULT_OPERATORS. Also set the same STAGGER_BLOCKS (0-5, default 3) on all three relayers.
+
+The deployed vault has no view that returns its operator list. Adding one would change the vault wasm and require a new deployment. The relayer receives only the path of RELEASE_CMD, a wrapper that sets its own BBC keystore, and it only loads its Base signing key, so it cannot derive its BBC address itself. The Base token stores operators as an unordered mapping, which can also change when operators are rotated. For these reasons the check uses pinned public configuration. The launcher must take both address settings from the reviewed deployment record, and each OPERATOR_BBC_ADDRESS must match the keystore in that operator's wrapper. The check detects inconsistent configuration; it does not prove which key the wrapper will use.
