@@ -55,8 +55,9 @@ if (process.env.HOLDER_KEYSTORE || process.env.HOLDER_PASSWORD_FILE) {
   passwordFile = process.env.HOLDER_PASSWORD_FILE;
   if (!ks || !passwordFile) throw new Error('HOLDER_KEYSTORE and HOLDER_PASSWORD_FILE must be set together');
 } else {
-  ks = process.env.DEPLOYER_KEYSTORE || '/home/<USER>/.bbc-bridge-sepolia/deployer.json';
-  passwordFile = process.env.DEPLOYER_PASSWORD_FILE || '/home/<USER>/.bbc-bridge-sepolia/deployer.pass';
+  if (!process.env.DEPLOYER_KEYSTORE || !process.env.DEPLOYER_PASSWORD_FILE) throw new Error('DEPLOYER_KEYSTORE and DEPLOYER_PASSWORD_FILE are required');
+  ks = process.env.DEPLOYER_KEYSTORE;
+  passwordFile = process.env.DEPLOYER_PASSWORD_FILE;
 }
 const { json: keystoreJson, password: pw } = readE2eKeystore(ks, passwordFile);
 const wallet = (await Wallet.fromEncryptedJson(keystoreJson, pw)).connect(provider);

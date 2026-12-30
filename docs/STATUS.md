@@ -1,7 +1,7 @@
 # Status (2026-12-28, PT)
 
 **Beta · AI security-reviewed, not yet independently audited.** Not deployed anywhere. No testnet or
-mainnet deploys, no hosting, no funds. Private repo.
+mainnet deploys, no hosting, no funds.
 
 ## Done in the first hardening round
 
