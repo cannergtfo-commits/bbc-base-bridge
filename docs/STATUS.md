@@ -52,11 +52,11 @@ mainnet deploys, no hosting, no funds. Private repo.
 
 ### EVM (`evm/`)
 - Foundry project (solc 0.8.30, OpenZeppelin 5.7.0 vendored in `evm/lib`).
-- Added a per-claim cap `MAX_CLAIM` = 100 BBC and a non-zero recipient check on `claim`.
+- There are no per-claim, per-burn or daily caps on `WrappedBBC`. Claims require a non-zero recipient address.
 - Target documented as Base Sepolia (84532), later Base mainnet (8453).
 - Tests: 12 passing (sorted signatures, unsorted, duplicate signer, non-operator, too few,
-  replay, recipient/amount binding, wrong chain id, daily limit, guardian pause, burn caps,
-  claim cap).
+  replay, recipient/amount binding, wrong chain id, emergency limits, guardian pause,
+  wind-down).
 
 ## Known gaps
 See `docs/ROADMAP.md`.
@@ -99,17 +99,15 @@ Commits:
 | CW-6 decrypted seed zeroization | Confirmed and hardened (round 2) | `decrypt_seed` returns `SecretSeed`, which implements `ZeroizeOnDrop`. The signer also wipes it explicitly after deriving the key pair (`signer/src/main.rs:293`). |
 | UI: txids and state in `/status` | Added | Each release has `state` (`pending`, `sent`, `confirmed`, `failed_retryable`, `final_already_released`, plus `manual_review`), `releaseTxids`, `receiptStatus`; `/status` adds `releaseStateCounts` and `recentLocks` (lock txid + event index). Legacy `submitted` is true only when done. |
 
-Vault wasm re-pinned for round 4 preparation: sha256 `a74e4c8e0a49b997dbb95bda0ed91846ac811556f18c8d9242e25a8bacedf5c6`, code hash `407dbe7031151b6b4308a35424c192102d495f96f0f7322d138136bf2b2f8fb3`, 13,509 bytes (`scripts/expected/vault.txt`).
+Vault wasm re-pinned for the reviewed round 6 vault: sha256 `76acad29a45519e39c4791f2d9d6a0891ebed864ea3150b807c766b06588560b`, code hash `e98e78198de31b12b15faeb1d4d3b59623ba9c5084b71f0ef7566a2f1f389934`, 14,669 bytes (`scripts/expected/vault.txt`).
 Placeholder operators still compiled in, so these hashes change once real operators are set.
 
-### Daily caps are asymmetric
-The BBC vault limits **releases** (BBC paid out for burns on Base): 100 BBC per release and
-1,000 BBC per day (`block_height / 2,880`). The Base token limits **claims** (wBBC minted for
-locks on BBC): 100 wBBC per claim and 1,000 wBBC per UTC day. Locks on BBC and burns on Base
-have no daily cap of their own, so burns beyond 1,000 BBC in a day queue on the BBC side until
-the next vault day, and locks beyond 1,000 BBC in a day queue until the next UTC day on Base.
-The vault day (block height) and the token day (UTC timestamp) do not reset at the same moment.
-Fixed windows also allow up to 2x the daily cap across a day boundary (L-2).
+### No default amount caps
+Neither the BBC vault nor the Base token has default per-transaction or daily amount caps.
+Burns on Base must fit in uint128 because the BBC vault encodes release amounts as uint128.
+The Base token has emergency rate limits, off by default. The guardian can enable or tighten
+them; only the timelock can loosen or disable them. During wind-down, burns bypass the
+emergency burn limit. See [the wind-down runbook](WIND-DOWN-RUNBOOK.md).
 
 ### Signer exit codes (for `RELEASE_CMD`)
 0 confirmed (or confirmed already released) · 2 bad input/config · 3 simulation refused ·
@@ -175,7 +173,7 @@ merged with `cw/bbc-side-r1` @ `3c1b63e`. Local only; nothing pushed or deployed
 ### BR2-6: out-of-range burns go to manual review
 The Base-side L-6 check silently skipped burns with amount 0, amount over 100 BBC, or a
 non-integer amount before the BBC-side check could record them. That skip is removed
-(`relayer/relayer.mjs`, `pollBurns`). Such burns, burns to the vault, to zero, or with a bad
+(`relayer/relayer.mjs`, `pollBurns`). Only amounts that are not positive integers within uint128 remain out of range. Such burns, burns to the vault, to zero, or with a bad
 recipient are stored as `manual_review` with `payload: null`, counted in `/status`
 `manualReview`, and alerted every loop. Tests: `relayer/relayer.test.mjs` (H-3/L-6 and BR2-6/L-6).
 

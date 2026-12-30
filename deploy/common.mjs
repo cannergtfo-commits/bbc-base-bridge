@@ -233,6 +233,7 @@ export async function prepare(env=process.env,options={}){
  const deployer=address(req('DEPLOYER'),'DEPLOYER');
  const guardian=address(req('GUARDIAN'),'GUARDIAN');
  const delay=integer(req('TIMELOCK_DELAY'),'TIMELOCK_DELAY',{min:1n,max:30n*86400n});
+ need(!mainnet||delay>=172800n,'TIMELOCK_DELAY on Base mainnet (8453) must be at least 172800 seconds (48 hours)');
  for(const k of ['PER_TX_CAP','DAILY_CAP'])need(env[k]===undefined,k+' is obsolete and must be unset; deployment has no caps');
  const operators=unique(list(req('OPERATORS'),'OPERATORS').map((x,i)=>address(x,'OPERATORS['+i+']')),'OPERATORS');
  need(operators.length===3,'OPERATORS must contain exactly three EVM addresses');

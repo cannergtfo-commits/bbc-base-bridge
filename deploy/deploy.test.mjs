@@ -1,3 +1,4 @@
+import {checkPostLaunchWindDown} from './verify.mjs';
 import {execFileSync} from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -79,7 +80,7 @@ test('mainnet confirmation is bound to the chain and parameters',async()=>{
  assert.throws(()=>checkMainnetConfirmation(c,{CONFIRM_MAINNET:'yes'}),/mainnet broadcast refused/);
  assert.throws(()=>checkMainnetConfirmation(c,{CONFIRM_MAINNET:confirmation(84532,c.paramsHash)}),/mainnet broadcast refused/);
  assert.doesNotThrow(()=>checkMainnetConfirmation(c,{CONFIRM_MAINNET:confirmation(8453,c.paramsHash)}));
- const changed=await prep({...e,TIMELOCK_DELAY:'86400'});
+ const changed=await prep({...e,TIMELOCK_DELAY:'259200'});
  assert.notEqual(changed.paramsHash,c.paramsHash);
  assert.throws(()=>checkMainnetConfirmation(changed,{CONFIRM_MAINNET:confirmation(8453,c.paramsHash)}),/mainnet broadcast refused/);
 });
@@ -104,4 +105,26 @@ test('rejects the previous vault source that has no wind-down',async()=>{
  const replacement=previous.replace(marker+'[[0; 32]; 3];',marker+operators+';');
  fs.writeFileSync(e.VAULT_SOURCE,replacement);
  await assert.rejects(prep(e),/VAULT_SOURCE differs/);
+});
+
+test('mainnet requires a timelock delay of at least 48 hours; Sepolia may use less',async()=>{
+ const e=fixture(8453);
+ for(const delay of ['1','60','86400','172799'])
+  await assert.rejects(prep({...e,TIMELOCK_DELAY:delay}),/at least 172800/);
+ for(const delay of ['172800','259200']){
+  const c=await prep({...e,TIMELOCK_DELAY:delay});
+  assert.equal(c.params.timelockDelay,delay);
+ }
+ const sepolia=await prep({...fixture(84532),TIMELOCK_DELAY:'60'});
+ assert.equal(sepolia.params.timelockDelay,'60');
+});
+
+test('post-launch verification requires the Base and vault wind-down states and cutoffs to match',()=>{
+ assert.equal(checkPostLaunchWindDown(false,0n,{active:false,cutoffNonce:'0'}).ok,true);
+ assert.equal(checkPostLaunchWindDown(true,0n,{active:true,cutoffNonce:'0'}).ok,true);
+ assert.equal(checkPostLaunchWindDown(true,3n,{active:true,cutoffNonce:'3'}).ok,true);
+ assert.equal(checkPostLaunchWindDown(true,2n,{active:true,cutoffNonce:'3'}).ok,false);
+ assert.equal(checkPostLaunchWindDown(true,4n,{active:true,cutoffNonce:'3'}).ok,false);
+ assert.equal(checkPostLaunchWindDown(false,0n,{active:true,cutoffNonce:'0'}).ok,false);
+ assert.equal(checkPostLaunchWindDown(true,0n,{active:false,cutoffNonce:'0'}).ok,false);
 });

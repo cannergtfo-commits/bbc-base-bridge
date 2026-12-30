@@ -116,7 +116,9 @@ export async function verify(ctx,record,url,{postLaunch=false}={}){
  eq('token symbol',await get('symbol'),p.tokenSymbol);
  eq('token decimals',await get('decimals'),18);
  eq('token EIP-712 domain',await get('domainSeparator'),E.TypedDataEncoder.hashDomain({name:'WrappedBBC',version:'1',chainId:p.chainId,verifyingContract:token}));
- eq('timelock delay',await call(url,timelock,timeAbi,'getMinDelay',[],blockHex),p.timelockDelay);
+ const currentDelay=await call(url,timelock,timeAbi,'getMinDelay',[],blockHex);
+ eq('timelock delay',currentDelay,p.timelockDelay);
+ if(p.chainId===8453)add('mainnet timelock delay at least 48 hours',BigInt(currentDelay)>=172800n,currentDelay.toString());
 
  if(!postLaunch){
   eq('token operator count',await get('operatorCount'),p.operators.length);
@@ -164,6 +166,11 @@ export async function verify(ctx,record,url,{postLaunch=false}={}){
  return {ok:failed.length===0,chainId:p.chainId,rpc:new URL(url).origin,block,paramsHash:ctx.paramsHash,addresses:record.addresses,roles,checks};
 }
 
+export function checkPostLaunchWindDown(active,cutoff,vault){
+ const consistent=Boolean(vault)&&active===vault.active&&BigInt(cutoff)===BigInt(vault.cutoffNonce);
+ return {name:'token wind-down cutoff equals BBC vault cutoff',ok:consistent,actual:{baseActive:active,baseCutoff:cutoff.toString(),vault}};
+}
+
 async function main(){
  const args=process.argv.slice(2);
  need(args.length>=1&&args.length<=2 && (args.length===1||args[1]==='--post-launch'),'usage: node deploy/verify.mjs <deployment.json> [--post-launch]');
@@ -179,9 +186,8 @@ async function main(){
    const ti=new E.Interface(ctx.art.token.abi);
    const active=await call(urls[i],record.addresses.token,ti,'windDown');
    const cutoff=await call(urls[i],record.addresses.token,ti,'windDownCutoffNonce');
-   const consistent=!active||(bbc.windDown.active&&cutoff<=BigInt(bbc.windDown.cutoffNonce));
-   r.checks.push({name:'token wind-down cutoff within BBC vault cutoff',ok:consistent,actual:{baseActive:active,baseCutoff:cutoff.toString(),vault:bbc.windDown}});
-   r.ok=r.ok&&consistent;
+   r.checks.push(checkPostLaunchWindDown(active,cutoff,bbc.windDown));
+   r.ok=r.ok&&r.checks.at(-1).ok;
   }
  }
  const out={ok:results.every(r=>r.ok),bbc,results};

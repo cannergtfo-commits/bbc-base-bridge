@@ -18,7 +18,7 @@ The BBC vault must be deployed first. Deploy order on Base is Safe, TimelockCont
 | SAFE_THRESHOLD | Safe threshold, at least 2 and at most the number of owners |
 | SAFE_ADDRESS | Alternative: existing canonical Safe 1.4.1 L2 proxy. If SAFE_OWNERS or SAFE_THRESHOLD are also supplied, they must match it |
 | GUARDIAN | EVM address that can pause the token, enable or tighten emergency rate limits, and enter wind-down |
-| TIMELOCK_DELAY | Integer seconds, 1 through 2592000; 172800 is the proposed 48 hours |
+| TIMELOCK_DELAY | Integer seconds; Base mainnet (8453) requires at least 172800 (48 hours); Base Sepolia allows 1 or more; maximum 2592000 |
 | OPERATORS | Three ordered Base operator addresses, matching VAULT_CONFIG |
 | OPERATOR_THRESHOLD | 2 or 3, matching the vault |
 | VAULT_OPERATORS | Three ordered BBC operator addresses, matching VAULT_CONFIG, VAULT_SOURCE and VAULT_WASM |
@@ -48,7 +48,7 @@ The BBC vault must enter wind-down first through enter_wind_down(), a 2-of-3 ope
 
 A second call to enterWindDown reverts, so the guardian cannot overwrite or raise an existing cutoff. Wind-down is **one-way** on both the BBC vault and Base: there is no exit function. Only the timelock can call raiseCutoff(newCutoffNonce), and only to increase the cutoff when the initial value was too low and stranded earlier locks. The corrected cutoff must never exceed the finalized BBC vault's wind_down().cutoff_nonce. Burns remain open during wind-down and are not subject to the emergency burn limit. A pause still stops both claims and burns.
 
-Read-only helper: `node deploy/winddown-calldata.mjs <deployment.json>` reads the pinned BBC vault and prints enterWindDown calldata after the wind-down block has the node's recommended confirmations. Add `--wait` to wait for finality. Add `--raise` to generate delayed timelock correction calldata up to the vault cutoff, or `--raise <newCutoffNonce>` for a smaller increase. The helper sends no transactions.
+**Required** read-only helper for every enterWindDown and raiseCutoff call (see [wind-down runbook](../docs/WIND-DOWN-RUNBOOK.md)): `node deploy/winddown-calldata.mjs <deployment.json>` reads the pinned BBC vault and prints enterWindDown calldata after the wind-down block has the node's recommended confirmations. Add `--wait` to wait for finality. Add `--raise` to generate delayed timelock correction calldata up to the vault cutoff, or `--raise <newCutoffNonce>` for a smaller increase. The helper sends no transactions.
 
 The vault source is the reviewed r6 vault, cw/hardening-r6 at 23479426ea756f99f05091bca6924581daa6cac7, approved by the head of security.
 
