@@ -401,3 +401,162 @@ test('CW2-1: missing best_id fails closed', async () => {
   chain.bestId = 'zz';
   await assert.rejects(burnReleasedConfirmed(burn), /best_id/);
 });
+
+// Round 3c: unsent exit 5 and relayer-side verification of already_released.
+const r3cShim = path.join(dir, 'r3c-signer.cjs');
+const r3cTxid = 'ab'.repeat(32);
+fs.writeFileSync(r3cShim, [
+  '#!/usr/bin/env node',
+  "const fs = require('fs');",
+  'const countFile = ' + JSON.stringify(countFile) + ';',
+  'const chainFile = ' + JSON.stringify(path.join(dir, 'r3c-chain.json')) + ';',
+  'const broadcastFile = ' + JSON.stringify(path.join(dir, 'r3c-broadcasts')) + ';',
+  "fs.writeFileSync(countFile, String(Number(fs.readFileSync(countFile, 'utf8')) + 1));",
+  "const c = JSON.parse(fs.readFileSync(chainFile, 'utf8'));",
+  "if (c.mode === 'already') { console.log('release_status already_released'); process.exit(0); }",
+  "if (c.mode === 'legacy') {",
+  "  console.log('txid " + r3cTxid + "');",
+  "  console.log('valid_until 50500');",
+  "  console.error('error: released view is positive but no confirmed VaultReleased yet; not broadcasting, retry later');",
+  "  console.log('release_status pending'); process.exit(5);",
+  "}",
+  "if (c.mode === 'broadcast_error') {",
+  "  console.log('txid " + r3cTxid + "');",
+  "  console.log('valid_until 50500');",
+  "  console.error('error: broadcast failed: connection reset');",
+  "  console.log('release_status pending'); process.exit(5);",
+  "}",
+  "if (c.released) {",
+  "  console.log('broadcast none');",
+  "  console.log('release_status pending');",
+  "  process.exit(5);",
+  "}",
+  "fs.appendFileSync(broadcastFile, 'sent\\n');",
+  "console.log('txid " + r3cTxid + "');",
+  "console.log('valid_until 50500');",
+  "console.log('sent release txid " + r3cTxid + "');",
+  "console.log('release_status pending');",
+  "process.exit(5);",
+  "",
+].join('\n'), { mode: 0o755 });
+
+async function withR3cSigner(body) {
+  const original = process.env.RELEASE_CMD;
+  process.env.RELEASE_CMD = r3cShim;
+  reset();
+  const broadcastFile = path.join(dir, 'r3c-broadcasts');
+  fs.writeFileSync(broadcastFile, '');
+  const r = addRelease({ state: 'pending', releaseTxids: [], validUntil: undefined, attempts: 0 });
+  const setChain = (height, mode = 'normal') => {
+    chain.logs = height == null ? [] : [releaseLog(r.burnId, height)];
+    fs.writeFileSync(path.join(dir, 'r3c-chain.json'), JSON.stringify({ released: height != null, mode }));
+  };
+  const broadcasts = () => fs.readFileSync(broadcastFile, 'utf8').split('\n').filter(Boolean).length;
+  try {
+    await body({ r, setChain, broadcasts });
+  } finally {
+    process.env.RELEASE_CMD = original;
+    reset();
+  }
+}
+
+test('R3-S1: shallow release stays pending; after it reorgs out the next loop broadcasts', async () => {
+  await withR3cSigner(async ({ r, setChain, broadcasts }) => {
+    setChain(chain.best - 1);
+    await submit();
+    assert.equal(signerCalls(), 1);
+    assert.equal(r.state, 'pending');
+    assert.deepEqual(r.releaseTxids, []);
+    assert.equal(r.validUntil, undefined);
+    assert.equal(broadcasts(), 0);
+
+    // Still shallow: next loop checks again without broadcasting.
+    await submit();
+    assert.equal(signerCalls(), 2);
+    assert.equal(r.state, 'pending');
+    assert.equal(broadcasts(), 0);
+
+    // The release disappears. No blocks need to pass for the next loop to retry.
+    setChain(null);
+    chain.bestId = 'ab'.repeat(32);
+    await submit();
+    assert.equal(signerCalls(), 3);
+    assert.equal(broadcasts(), 1);
+    assert.equal(r.state, 'sent');
+    assert.deepEqual(r.releaseTxids, [r3cTxid]);
+    assert.equal(r.validUntil, 50500);
+
+    // The broadcast transaction is tracked; do not broadcast again.
+    chain.tx = () => ({ height: null });
+    await submit();
+    assert.equal(signerCalls(), 3);
+    assert.equal(broadcasts(), 1);
+    assert.equal(r.state, 'sent');
+  });
+});
+
+test('R3-S1: legacy unsent exit 5 is pending, ambiguous broadcast failure stays sent', async () => {
+  await withR3cSigner(async ({ r, setChain }) => {
+    setChain(null, 'legacy');
+    await submit();
+    assert.equal(r.state, 'pending');
+    assert.deepEqual(r.releaseTxids, []);
+    assert.equal(r.validUntil, undefined);
+
+    setChain(null, 'broadcast_error');
+    await submit();
+    assert.equal(signerCalls(), 2);
+    assert.equal(r.state, 'sent');
+    assert.deepEqual(r.releaseTxids, [r3cTxid]);
+    assert.equal(r.validUntil, 50500);
+  });
+});
+
+test('R3-S2: already_released becomes final only after the relayer sees 120 confirmations', async () => {
+  await withR3cSigner(async ({ r, setChain }) => {
+    setChain(chain.best - 118, 'already'); // 119 confirmations
+    await submit();
+    assert.equal(r.state, 'pending');
+    assert.equal(r.submitted, false);
+
+    chain.view = 'malformed';
+    await submit();
+    assert.equal(signerCalls(), 2);
+    assert.equal(r.state, 'pending');
+    assert.equal(r.submitted, false);
+
+    chain.view = null;
+    setChain(null, 'already');
+    await submit();
+    assert.equal(signerCalls(), 3);
+    assert.equal(r.state, 'pending');
+
+    setChain(chain.best - 119, 'already'); // 120 confirmations
+    await submit();
+    assert.equal(signerCalls(), 4);
+    assert.equal(r.state, 'final_already_released');
+    assert.equal(r.submitted, true);
+
+    await submit();
+    assert.equal(signerCalls(), 4);
+  });
+});
+
+test('R3-S2: unverified already_released after a broadcast remains sent', async () => {
+  await withR3cSigner(async ({ r, setChain }) => {
+    const custom = path.join(dir, 'r3c-sent.sh');
+    fs.writeFileSync(custom, [
+      '#!/bin/sh',
+      'echo txid ' + r3cTxid,
+      'echo valid_until 50500',
+      'echo release_status already_released',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    process.env.RELEASE_CMD = custom;
+    setChain(chain.best - 1);
+    await submit();
+    assert.equal(r.state, 'sent');
+    assert.equal(r.submitted, false);
+    assert.deepEqual(r.releaseTxids, [r3cTxid]);
+  });
+});

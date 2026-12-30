@@ -570,9 +570,10 @@ test('H-1: included-but-failed release is retryable unless the burn is confirmed
   assert.equal(r.submitted, true);
 });
 
-test('H-1: signer reporting already_released is final', async () => {
+test('H-1: signer reporting already_released is final only when the relayer confirms it', async () => {
   installChainStub();
   const r = oneRelease();
+  releasedBurns = new Set([r.burnId.toLowerCase()]);
   fakeSigner('already');
   process.env.RELEASE_CMD = shim;
   await submit();

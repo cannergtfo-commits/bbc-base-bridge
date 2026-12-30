@@ -718,21 +718,33 @@ async function submit() {
     r.attempts = (r.attempts || 0) + 1;
     let out = '';
     let code = 0;
+    let errOut = '';
     try {
       const res = await run(env.RELEASE_CMD, [r.payload], { timeout: 900_000 });
       out = res.stdout;
     } catch (e) {
       out = e.stdout ?? '';
+      errOut = String(e.stderr ?? '');
       code = typeof e.code === 'number' ? e.code : -1;
       r.lastError = e.message;
     }
     const parsed = parseSignerOutput(out);
+    // R3-S1: ignore tracking data when the signer says this invocation sent nothing.
+    // Ambiguous broadcast failures do not carry these markers and remain tracked.
+    const legacyUnsent = code === 5 && /^error: (?:released view is positive but no confirmed VaultReleased yet; not broadcasting, retry later|AlreadyExists but no confirmed VaultReleased for this burn; retry later)\s*$/m.test(errOut);
+    const unsent = /^broadcast none\s*$/m.test(String(out)) || legacyUnsent;
+    if (unsent) {
+      parsed.txid = null;
+      parsed.validUntil = null;
+    }
     if (parsed.txid && !r.releaseTxids.includes(parsed.txid)) r.releaseTxids.push(parsed.txid);
     if (parsed.validUntil != null) r.validUntil = parsed.validUntil;
 
     if (code === 0) {
       if (parsed.status === 'already_released') {
-        setReleaseState(r, 'final_already_released');
+        // R3-S2: verify at least 120 confirmations ourselves before finalizing.
+        const done = await burnReleasedConfirmed(r.burnId).catch(() => false);
+        setReleaseState(r, done ? 'final_already_released' : (parsed.txid ? 'sent' : 'pending'));
       } else if (parsed.txid) {
         // Exit 0 is only trusted after we verify the receipt ourselves.
         setReleaseState(r, 'sent');
@@ -744,7 +756,8 @@ async function submit() {
       }
       if (DONE_STATES.has(r.state)) r.lastError = null;
     } else if (code === 5) {
-      // Pending: broadcast but not yet confirmed, or AlreadyExists without a confirmed release.
+      // Pending: with a txid, a broadcast was attempted and is tracked. Without a txid,
+      // nothing was sent: remain pending and retry on the normal 30 s loop.
       setReleaseState(r, parsed.txid ? 'sent' : 'pending');
       if (r.state === 'pending' && (await burnReleasedConfirmed(r.burnId).catch(() => false))) {
         setReleaseState(r, 'final_already_released');
