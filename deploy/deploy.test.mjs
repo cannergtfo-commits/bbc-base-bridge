@@ -1,5 +1,4 @@
 import {checkPostLaunchWindDown} from './verify.mjs';
-import {execFileSync} from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -95,19 +94,10 @@ test('rejects an old vault configuration that still declares caps',async()=>{
  await assert.rejects(prep(e),/VAULT_SOURCE differs/);
 });
 
-test('rejects the previous vault source that has no wind-down',async(t)=>{
+test('rejects the previous vault source that has no wind-down',async()=>{
  const e=fixture();
- if (!fs.existsSync(path.join(ROOT,'.git'))) {
-  t.skip('git history is unavailable');
-  return;
- }
- try {
-  execFileSync('git',['cat-file','-e','c432960^{commit}'],{cwd:ROOT,stdio:'ignore'});
- } catch {
-  t.skip('previous vault source commit is unavailable');
-  return;
- }
- const previous=execFileSync('git',['show','c432960:vault/src/lib.rs'],{cwd:ROOT,encoding:'utf8'});
+ const previous=fs.readFileSync(path.join(ROOT,'deploy/fixtures/vault-before-wind-down.rs'),'utf8');
+ assert.ok(!/\b(?:enter_wind_down|wind_down)\b/.test(previous),'fixture must be a vault without wind-down');
  const current=fs.readFileSync(e.VAULT_SOURCE,'utf8');
  const marker='const OPERATORS: [Addr; 3] = ';
  const start=current.indexOf(marker)+marker.length;
