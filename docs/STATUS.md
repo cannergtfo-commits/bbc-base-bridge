@@ -99,7 +99,7 @@ Commits:
 | CW-6 decrypted seed zeroization | Confirmed and hardened (round 2) | `decrypt_seed` returns `SecretSeed`, which implements `ZeroizeOnDrop`. The signer also wipes it explicitly after deriving the key pair (`signer/src/main.rs:293`). |
 | UI: txids and state in `/status` | Added | Each release has `state` (`pending`, `sent`, `confirmed`, `failed_retryable`, `final_already_released`, plus `manual_review`), `releaseTxids`, `receiptStatus`; `/status` adds `releaseStateCounts` and `recentLocks` (lock txid + event index). Legacy `submitted` is true only when done. |
 
-Vault wasm re-pinned in round 2: sha256 `b1dd92260e10ac6ddd3f230f4e396f84d1b28ae539bf74a0cd15ca9031f0fc2b`, code hash `0d024096634235e5d6d3e88ff7f6fdbbb7481c5c80104ee98ae936d5d472d220`, 13,777 bytes (`scripts/expected/vault.txt`).
+Vault wasm re-pinned for round 4 preparation: sha256 `a74e4c8e0a49b997dbb95bda0ed91846ac811556f18c8d9242e25a8bacedf5c6`, code hash `407dbe7031151b6b4308a35424c192102d495f96f0f7322d138136bf2b2f8fb3`, 13,509 bytes (`scripts/expected/vault.txt`).
 Placeholder operators still compiled in, so these hashes change once real operators are set.
 
 ### Daily caps are asymmetric
