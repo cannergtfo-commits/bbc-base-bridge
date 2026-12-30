@@ -474,3 +474,121 @@ fn r6_wind_down_with_no_locks_has_cutoff_nonce_zero() {
     assert_eq!(u64::from_le_bytes(out[1..9].try_into().unwrap()), 0);
     assert_eq!(u64::from_le_bytes(out[9..17].try_into().unwrap()), 10_000);
 }
+
+fn pending_vote_view(h: &mut MockHost) -> (u8, u64, u64) {
+    let out = view(h, wind_down_vote, &[], 0).unwrap();
+    assert_eq!(out.len(), 17);
+    (
+        out[0],
+        u64::from_le_bytes(out[1..9].try_into().unwrap()),
+        u64::from_le_bytes(out[9..17].try_into().unwrap()),
+    )
+}
+
+#[test]
+fn wind_down_vote_is_valid_until_the_last_block_before_expiry() {
+    let mut h = host();
+    assert_eq!(pending_vote_view(&mut h), (0, 0, 0));
+    h.run(OP1, &[], enter_wind_down).unwrap();
+    assert_eq!(pending_vote_view(&mut h), (1, 10_000, 12_880));
+    h.height = 10_000 + WIND_DOWN_VOTE_EXPIRY_BLOCKS - 1;
+    h.run(OP2, &[], enter_wind_down).unwrap();
+    assert_eq!(view(&mut h, wind_down, &[], 0).unwrap()[0], 1);
+    assert_eq!(pending_vote_view(&mut h), (0, 0, 0));
+}
+
+#[test]
+fn expired_wind_down_vote_does_not_combine_with_a_later_vote() {
+    let mut h = host();
+    h.height = 0;
+    h.run(OP1, &[], enter_wind_down).unwrap();
+    assert_eq!(pending_vote_view(&mut h), (1, 0, 2_880));
+    h.height = WIND_DOWN_VOTE_EXPIRY_BLOCKS;
+    assert_eq!(pending_vote_view(&mut h), (0, 0, 0));
+    h.run(OP2, &[], enter_wind_down).unwrap();
+    assert_eq!(view(&mut h, wind_down, &[], 0).unwrap(), vec![0; 17]);
+    assert_eq!(pending_vote_view(&mut h), (2, 2_880, 5_760));
+    assert_eq!(h.events.last().unwrap(), &(VOTE, vec![4, 1, 2]));
+    do_lock(&mut h, USER, ONE_BBC).unwrap();
+
+    h.height = 5_760;
+    h.run(OP2, &[], enter_wind_down).unwrap();
+    assert_eq!(pending_vote_view(&mut h), (2, 5_760, 8_640));
+    h.run(OP1, &[], enter_wind_down).unwrap();
+    let out = view(&mut h, wind_down, &[], 0).unwrap();
+    assert_eq!(out[0], 1);
+    assert_eq!(u64::from_le_bytes(out[1..9].try_into().unwrap()), 1);
+}
+
+#[test]
+fn operator_can_cancel_only_its_own_pending_wind_down_vote() {
+    let mut h = host();
+    assert_eq!(
+        h.run(OP1, &[], cancel_wind_down_vote),
+        Err(Error::InvalidState)
+    );
+    h.run(OP1, &[], enter_wind_down).unwrap();
+    assert_eq!(
+        h.run(STRANGER, &[], cancel_wind_down_vote),
+        Err(Error::Unauthorized)
+    );
+    assert_eq!(
+        h.run(OP2, &[], cancel_wind_down_vote),
+        Err(Error::InvalidState)
+    );
+    assert_eq!(
+        h.run(OP1, &[1], cancel_wind_down_vote),
+        Err(Error::InvalidArgument)
+    );
+    h.value = 1;
+    assert_eq!(
+        h.run(OP1, &[], cancel_wind_down_vote),
+        Err(Error::InvalidArgument)
+    );
+    h.value = 0;
+    assert_eq!(pending_vote_view(&mut h).0, 1);
+
+    h.run(OP1, &[], cancel_wind_down_vote).unwrap();
+    assert_eq!(
+        h.events.last().unwrap(),
+        &(WIND_DOWN_VOTE_CANCELLED, vec![0])
+    );
+    assert_eq!(pending_vote_view(&mut h), (0, 0, 0));
+
+    h.run(OP2, &[], enter_wind_down).unwrap();
+    assert_eq!(view(&mut h, wind_down, &[], 0).unwrap()[0], 0);
+    assert_eq!(pending_vote_view(&mut h).0, 2);
+    h.run(OP1, &[], enter_wind_down).unwrap();
+    assert_eq!(view(&mut h, wind_down, &[], 0).unwrap()[0], 1);
+
+    assert_eq!(
+        h.run(OP1, &[], cancel_wind_down_vote),
+        Err(Error::InvalidState)
+    );
+    assert_eq!(view(&mut h, wind_down, &[], 0).unwrap()[0], 1);
+}
+
+#[test]
+fn wind_down_vote_can_be_cancelled_while_paused_and_view_rejects_input() {
+    let mut h = host();
+    h.run(OP1, &[], pause).unwrap();
+    h.run(OP2, &[], pause).unwrap();
+    h.run(OP3, &[], enter_wind_down).unwrap();
+    assert_eq!(
+        view(&mut h, wind_down_vote, &[1], 0),
+        Err(Error::InvalidArgument)
+    );
+    assert_eq!(
+        view(&mut h, wind_down_vote, &[], 1),
+        Err(Error::InvalidArgument)
+    );
+    h.run(OP3, &[], cancel_wind_down_vote).unwrap();
+    assert_eq!(pending_vote_view(&mut h), (0, 0, 0));
+
+    h.run(OP3, &[], enter_wind_down).unwrap();
+    h.height += WIND_DOWN_VOTE_EXPIRY_BLOCKS;
+    assert_eq!(
+        h.run(OP3, &[], cancel_wind_down_vote),
+        Err(Error::InvalidState)
+    );
+}

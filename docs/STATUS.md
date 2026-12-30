@@ -28,8 +28,8 @@ mainnet deploys, no hosting, no funds. Private repo.
   every pause or unpause, so votes from an earlier cycle never carry over. While paused, `lock` and
   `release` are refused (pending release votes are kept and can finish after unpause).
 - Wind-down starts off. The guardian or timelock enters it with enterWindDown(cutoffNonce). Wind-down is one-way; there is no exit. Only the timelock can raise the cutoff, using the helper to ensure it never exceeds the vault cutoff. Earlier locks remain claimable, and burns bypass the emergency burn limit unless the token is paused.
-- Vault source is the reviewed r6 vault: cw/hardening-r6 at 2347942, approved by the head of security.
-- No per-transaction or daily caps. Base token emergency rate limits are off by default; the guardian can enable or tighten them, and only the timelock can loosen or disable them.
+- The original unified vault matched the reviewed r6 vault at 2347942. This unified branch now includes unreviewed wind-down vote expiry and cancellation from 55600c5; the deployed regtest e2e vault remains the reviewed r6 build.
+- No per-transaction or daily caps. Amounts must be non-zero. Base token emergency rate limits are off by default; the guardian can enable or tighten them, and only the timelock can loosen or disable them.
 - Kept: one release per burn id, release votes keyed by the hash of the whole 80-byte proposal,
   value rejected on release.
 - Added: a repeated vote by the same operator is rejected; placeholder or duplicate compiled-in
@@ -108,6 +108,9 @@ Burns on Base must fit in uint128 because the BBC vault encodes release amounts 
 The Base token has emergency rate limits, off by default. The guardian can enable or tighten
 them; only the timelock can loosen or disable them. During wind-down, burns bypass the
 emergency burn limit. See [the wind-down runbook](WIND-DOWN-RUNBOOK.md).
+Amounts must be non-zero. The Vault day index remains available through `day_index()` for
+compatibility. Pause still stops locks and releases. The temporary bridge accepts the risk that
+two compromised operator keys can drain the vault.
 
 ### Signer exit codes (for `RELEASE_CMD`)
 0 confirmed (or confirmed already released) · 2 bad input/config · 3 simulation refused ·
@@ -204,3 +207,6 @@ or invalid signature exits 2. ERC-1271 contract burners are still checked manual
 - Releases require both `RELEASE_CMD` and `ENABLE_RELEASE_CMD=1` (INT2-1).
 - Plaintext `OPERATOR_KEY` is refused on every chain (BR1-4).
 - Solvency and manual-review helpers read the vault code hash from `scripts/expected/vault-pins.json` (INT2-2).
+
+### Wind-down vote expiry follow-up
+Default vault: sha256 7d9dd6d0180887f6540638e27679d59d972e9ef5602f88e1ac8cb4706d60d2bd, code hash a9381335594d475e06ff724352879fc20337632336a40ab6b8e53ce5cb028260, 16103 bytes. Not yet security-reviewed. The joint regtest e2e remains on code hash 089f818c29fcd2adf17e6952547cedae5fead7df1f121bc912d5060871db32cf.

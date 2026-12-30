@@ -7,7 +7,7 @@
 //
 // VAULT_OPERATORS defaults to the environment variable of that name.
 // Deployment record fields used: vault_sha256, vault_code_hash, operator_bbc (3 addresses,
-// bech32m or 0x hex, in compiled order), optional bbc_chain_id.
+// bech32m or 0x hex, in compiled order), bbc_chain_id (required for bech32m addresses unless supplied by --pins).
 // The wasm sha256 must equal the record and, when a pins file entry is selected, that pin.
 // The three operator payloads must appear exactly once each, as three consecutive 32-byte
 // values, in the compiled order. Exit 0 on success, 2 on any mismatch.
@@ -25,14 +25,28 @@ function arg(name) {
 }
 const strip = (s) => String(s ?? '').trim().toLowerCase().replace(/^0x/, '');
 
+// R6-4: bech32m addresses must use the prefix of the chain in the deployment record.
+const HRP_BY_CHAIN = new Map([
+  ['3149922305', 'bbc'],
+  ['3149922306', 'tbbc'],
+  ['3149922307', 'rbbc'],
+]);
+let expectedHrp;
+
 function payload(addr, label) {
   const a = String(addr ?? '').trim();
   if (/^(0x)?[0-9a-fA-F]{64}$/.test(a)) return strip(a);
+  let decoded;
   try {
-    return strip(decodeBbcAddress(a.toLowerCase()).hex);
+    decoded = decodeBbcAddress(a.toLowerCase());
   } catch {
     fail(label + ' is not a BBC address: ' + a);
   }
+  if (!expectedHrp) fail(label + ': deployment record needs bbc_chain_id to check the address prefix');
+  if (decoded.hrp !== expectedHrp) {
+    fail(label + ' has address prefix ' + decoded.hrp + ', expected ' + expectedHrp + ' for the BBC chain');
+  }
+  return strip(decoded.hex);
 }
 
 const wasmPath = arg('--wasm');
@@ -61,6 +75,32 @@ if (pinsPath) {
   if (!entry.vault_sha256 || entry.vault_sha256 === 'PENDING') fail('pins file entry ' + name + ' has no vault sha256 yet');
   if (strip(entry.vault_sha256) !== sha) fail('wasm sha256 does not match pins file entry ' + name);
   if (entry.vault_code_hash && strip(entry.vault_code_hash) !== codeHash) fail('wasm code hash does not match pins file entry ' + name);
+}
+
+const chains = [];
+if (Object.hasOwn(record, 'bbc_chain_id')) chains.push(['deployment record', record.bbc_chain_id]);
+if (pinsPath) {
+  const entry = JSON.parse(fs.readFileSync(pinsPath, 'utf8')).networks.find((n) => n.name === arg('--network'));
+  chains.push(['pins file entry', entry.bbc_chain_id]);
+}
+for (const [source, chain] of chains) {
+  const id = String(chain);
+  if (!HRP_BY_CHAIN.has(id)) fail(source + ' has an unsupported or missing bbc_chain_id: ' + id);
+}
+if (new Set(chains.map(([, c]) => String(c))).size > 1) {
+  fail('bbc_chain_id differs between the deployment record and the pins file entry');
+}
+if (chains.length) expectedHrp = HRP_BY_CHAIN.get(String(chains[0][1]));
+if (expectedHrp && record.vault_bech32m !== undefined) {
+  let vault;
+  try {
+    vault = decodeBbcAddress(String(record.vault_bech32m));
+  } catch {
+    fail('record vault_bech32m is not a BBC address');
+  }
+  if (vault.hrp !== expectedHrp) {
+    fail('record vault_bech32m has address prefix ' + vault.hrp + ', expected ' + expectedHrp);
+  }
 }
 
 const configured = operatorsRaw.split(',').map((a, i) => payload(a, 'VAULT_OPERATORS[' + i + ']'));

@@ -257,8 +257,29 @@ pub fn unpause(h: &mut impl Host) -> Result<()> {
     vote_pause(h, K_UNPAUSE_VOTE)
 }
 
-/// `enter_wind_down()`: 2-of-3 operator vote to stop new locks. Releases, pause and unpause are
-/// unaffected. Irreversible.
+/// Lifetime of an incomplete wind-down vote: 2,880 blocks (about 24 hours).
+pub const WIND_DOWN_VOTE_EXPIRY_BLOCKS: u64 = 2_880;
+/// Emitted when an operator revokes their own pending wind-down vote: operator index u8.
+pub const WIND_DOWN_VOTE_CANCELLED: Topic = topic("VaultWindDownVoteCancelled");
+
+/// Pending wind-down vote mask and the height at which it was cast.
+fn pending_wind_down(h: &impl Host) -> Result<(u8, u64)> {
+    let key = [b'V', K_WIND_DOWN_VOTE];
+    let votes = get_array::<1>(h, &key)?.map_or(0, |v| v[0]);
+    if votes == 0 {
+        return Ok((0, 0));
+    }
+    let Some(start) = get_array::<8>(h, b"wdstart")? else {
+        return Ok((0, 0));
+    };
+    let start = u64::from_le_bytes(start);
+    match h.block_height().checked_sub(start) {
+        Some(age) if age < WIND_DOWN_VOTE_EXPIRY_BLOCKS => Ok((votes, start)),
+        _ => Ok((0, 0)),
+    }
+}
+
+/// Two distinct operators vote to stop new locks permanently. An incomplete vote expires.
 pub fn enter_wind_down(h: &mut impl Host) -> Result<()> {
     no_input_no_value(h)?;
     let bit = operator_index(&h.caller())?;
@@ -266,7 +287,7 @@ pub fn enter_wind_down(h: &mut impl Host) -> Result<()> {
         return Err(Error::InvalidState);
     }
     let key = [b'V', K_WIND_DOWN_VOTE];
-    let prev = get_array::<1>(h, &key)?.map_or(0, |v| v[0]);
+    let (prev, _) = pending_wind_down(h)?;
     let mask = 1u8.checked_shl(u32::from(bit)).ok_or(Error::Overflow)?;
     if prev & mask != 0 {
         return Err(Error::AlreadyExists);
@@ -274,10 +295,12 @@ pub fn enter_wind_down(h: &mut impl Host) -> Result<()> {
     let votes = prev | mask;
     if votes.count_ones() < THRESHOLD {
         h.storage_write(&key, &[votes]);
+        h.storage_write(b"wdstart", &h.block_height().to_le_bytes());
         h.emit(&VOTE, &[K_WIND_DOWN_VOTE, bit, votes]);
         return Ok(());
     }
     h.storage_remove(&key);
+    h.storage_remove(b"wdstart");
     // Record the cutoff: the next lock nonce, and the height of the completing vote.
     // Every lock with nonce < cutoff nonce was made before wind-down.
     let cutoff_nonce = get_u64(h, b"nonce")?;
@@ -289,6 +312,52 @@ pub fn enter_wind_down(h: &mut impl Host) -> Result<()> {
     ev[..8].copy_from_slice(&cutoff_nonce.to_le_bytes());
     ev[8..].copy_from_slice(&cutoff_height.to_le_bytes());
     h.emit(&WOUND_DOWN, &ev);
+    Ok(())
+}
+
+/// Revoke the caller's own pending wind-down vote. Cannot undo completed wind-down.
+/// Allowed while paused.
+pub fn cancel_wind_down_vote(h: &mut impl Host) -> Result<()> {
+    no_input_no_value(h)?;
+    let bit = operator_index(&h.caller())?;
+    if is_winding_down(h)? {
+        return Err(Error::InvalidState);
+    }
+    let (prev, _) = pending_wind_down(h)?;
+    let mask = 1u8.checked_shl(u32::from(bit)).ok_or(Error::Overflow)?;
+    if prev & mask == 0 {
+        return Err(Error::InvalidState);
+    }
+    let rest = prev & !mask;
+    let key = [b'V', K_WIND_DOWN_VOTE];
+    if rest == 0 {
+        h.storage_remove(&key);
+        h.storage_remove(b"wdstart");
+    } else {
+        h.storage_write(&key, &[rest]);
+    }
+    h.emit(&WIND_DOWN_VOTE_CANCELLED, &[bit]);
+    Ok(())
+}
+
+/// View: pending vote mask u8 | start height u64 LE | expiry height u64 LE.
+/// All zero when there is no active pending vote.
+pub fn wind_down_vote(h: &mut impl Host) -> Result<()> {
+    no_input_no_value(h)?;
+    let mut out = [0u8; 17];
+    if !is_winding_down(h)? {
+        let (votes, start) = pending_wind_down(h)?;
+        if votes != 0 {
+            out[0] = votes;
+            out[1..9].copy_from_slice(&start.to_le_bytes());
+            out[9..17].copy_from_slice(
+                &start
+                    .saturating_add(WIND_DOWN_VOTE_EXPIRY_BLOCKS)
+                    .to_le_bytes(),
+            );
+        }
+    }
+    h.set_return(&out);
     Ok(())
 }
 
@@ -360,7 +429,9 @@ bbc_contract_env::export!(
     unpause,
     paused,
     enter_wind_down,
+    cancel_wind_down_vote,
     wind_down,
+    wind_down_vote,
     daily_remaining,
     day_index,
     released
