@@ -79,7 +79,8 @@ Rather than exposing operator hosts directly to the public internet, each operat
   4. **Verify & unpause:** Confirm `totalSupply() <= vaultBBCBalance`, then execute `unpause()` via timelocked Safe.
 
 ### Scenario C: Two Operator Hosts Compromised (2 of 3 keys stolen)
-- **Damage ceiling:** Bounded by `MAX_CLAIM = 100 BBC`, `DAILY_MINT_LIMIT = 1,000 BBC/day` (up to 2x across UTC midnight), `MAX_RELEASE = 100 BBC`, `DAILY_RELEASE_LIMIT = 1,000 BBC/day`.
+- **Wind-down:** Enter wind-down on the BBC vault first and wait for finality. Read `wind_down()` and confirm it is active. The guardian or timelock then calls `enterWindDown(cutoffNonce)` with the vault's `cutoff_nonce`. Only claims with `lockNonce < cutoffNonce` mint during wind-down. The guardian cannot change an existing cutoff; only the timelock can raise it with raiseCutoff, and never above the vault's cutoff_nonce. Wind-down is one-way on both chains; there is no exit. Burns during wind-down bypass the emergency burn limit. Pause overrides wind-down and stops both directions.
+- **Damage ceiling:** No default per-transaction or daily caps. Two compromised operator keys can mint unbacked wBBC and release the entire vault until the bridge is paused. The guardian can enable or tighten emergency rate limits on Base claims and burns; only the timelock can loosen or disable them.
 - **Response:** Guardian calls `WrappedBBC.pause()` immediately (cannot be unpaused by operators!). Freeze bridge permanently and coordinate recovery from remaining honest balances.
 
 ---
@@ -119,7 +120,7 @@ WantedBy=multi-user.target
 ### Mandatory Alerts (`M-2`)
 1. **Solvency invariant:** Page immediately if `WrappedBBC.totalSupply() > bbc_getBalance(VAULT)` (should NEVER happen).
 2. **Pause event:** Alert on any `Paused` / `Unpaused` or `VaultPaused` / `VaultUnpaused` event.
-3. **Cap usage:** Alert when `mintedOnDay[today]` exceeds 50% of `DAILY_MINT_LIMIT` (500 BBC).
+3. **Emergency limits:** Alert on every `EmergencyLimitsUpdated` event and monitor unusually large claims and burns.
 4. **Stalled relayer / missing logs:** Alert if `scannedBbc` or `scannedEvm` does not advance for > 15 min, or on any `unavailable_blocks` error.
 5. **Submitter gas floor:** Alert if submitter ETH balance on Base drops below `0.01 ETH` (when `SUBMIT_CLAIMS=1`).
 
@@ -141,3 +142,7 @@ Each release wrapper must set `EXPECTED_OPERATOR_ADDRESS` to that operator's `OP
 Before starting relayers, run `node scripts/check-vault-operators.mjs --wasm <pinned vault.wasm> --record <deployment record>` with `VAULT_OPERATORS` set. It checks the configured list against the operators compiled into the pinned wasm and against the deployment record. The vault still has no `operators()` view.
 
 The per-transaction and daily caps are removed by the user's decision. The accepted risk is that a compromise of two operator keys, or a critical bug, can drain the vault.
+
+## Planned mainnet operation
+
+The user remains the sole operator. Two hot operator keys run on separate machines; the third key is in cold storage as a manual backup. The Safe is 2-of-3, with the cold key and hardware wallets if available; owner addresses follow later. Users will most likely pay their own claim gas (`SUBMIT_CLAIMS=0`).

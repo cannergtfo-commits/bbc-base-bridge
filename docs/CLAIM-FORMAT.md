@@ -38,9 +38,9 @@ bytes32 public constant CLAIM_TYPEHASH = keccak256(
 | `bbcVault` | `bytes32` | Immutable 32-byte BBC vault contract address (raw decoded bech32m payload) |
 | `bbcTxId` | `bytes32` | 32-byte BBC lock transaction id (`LogInfo.txid` from `bbc_getLogs`, non-zero) |
 | `bbcEventIndex` | `uint32` | Event index within that BBC transaction (`LogInfo.index` from `bbc_getLogs`) |
-| `lockNonce` | `uint64` | Monotonic vault lock nonce from `VaultLocked` event data (bytes `0..8`, LE) |
+| `lockNonce` | `uint64` | Monotonic vault lock nonce from `VaultLocked` event data (bytes `0..8`, LE), starting at 0. During wind-down, only signed claims with `lockNonce < windDownCutoffNonce` can mint |
 | `to` | `address` | Fixed EVM recipient address (`!= address(0)`, `!= address(token)`) |
-| `amount` | `uint256` | Amount in 18-decimal base units (`0 < amount <= 100 ether`, matching BBC 18 decimals) |
+| `amount` | `uint256` | Amount in 18-decimal base units (`amount > 0`, matching BBC 18 decimals) |
 
 ### Replay Protection Key
 Replay protection on `WrappedBBC` is keyed on **`(bbcTxId, bbcEventIndex)`**:

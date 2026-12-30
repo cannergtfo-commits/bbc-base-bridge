@@ -164,6 +164,14 @@ test('CW-3: manual burn verification refuses unsafe or mismatched data', async (
   const z = await runEnv({ BURNER_REDIRECT_SIGNATURE: goodSig }, good);
   assert.equal(z.code, 2);
   assert.match(z.stderr, /not a positive integer/);
+  reset(101n * 10n ** 18n);
+  const large = await runEnv({ BURNER_REDIRECT_SIGNATURE: goodSig }, good);
+  assert.equal(large.code, 2, large.stderr);
+  assert.match(large.stderr, /burner redirect authorization signature is invalid/);
+  reset(1n << 128n);
+  const overflow = await runEnv({ BURNER_REDIRECT_SIGNATURE: goodSig }, good);
+  assert.equal(overflow.code, 2);
+  assert.match(overflow.stderr, /within u128/);
 });
 
 test('CW2-2: a redirected recipient needs a valid burner authorization signature', async () => {

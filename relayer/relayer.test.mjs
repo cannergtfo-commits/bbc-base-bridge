@@ -72,6 +72,8 @@ const defaultFetch = async (_url, init) => {
     };
   } else if (method === 'bbc_getLogs') {
     result = pages.shift();
+  } else if (method === 'bbc_call' && params.entry === 'wind_down') {
+    result = { ok: true, output: '00'.repeat(17), error: null };
   } else throw new Error('unexpected ' + method);
   const text = JSON.stringify({ jsonrpc: '2.0', id: 1, result });
   return { ok: true, status: 200, headers: { get: () => null }, text: async () => text, json: async () => JSON.parse(text) };
@@ -436,8 +438,9 @@ test('H-3/L-6: burns to the vault, to zero, or with a zero amount are held for m
     burnLog(0, VAULT_HEX, 10n ** 18n),
     burnLog(1, '0x' + '00'.repeat(32), 10n ** 18n),
     burnLog(2, '0x' + 'cc'.repeat(32), 0n),
-    burnLog(3, '0x' + 'cc'.repeat(32), 101n * 10n ** 18n),
+    burnLog(3, '0x' + 'cc'.repeat(32), 1n << 128n),
     burnLog(4, '0x' + 'cc'.repeat(32), 100n * 10n ** 18n),
+    burnLog(5, '0x' + 'cc'.repeat(32), 101n * 10n ** 18n),
   ]));
   const byNonce = Object.fromEntries(Object.values(state.releases).map((r) => [r.burnNonce, r]));
   for (const n of ['0', '1']) {
@@ -448,9 +451,12 @@ test('H-3/L-6: burns to the vault, to zero, or with a zero amount are held for m
   assert.equal(byNonce['2'].state, 'manual_review');
   assert.equal(byNonce['2'].payload, null);
   assert.match(byNonce['2'].manualReason, /amount is not a positive integer/);
-  // Round 6: caps removed, so 101 BBC is a normal release.
-  assert.equal(byNonce['3'].state, 'pending');
-  assert.ok(byNonce['3'].payload);
+  // An amount outside u128 is held; 101 BBC is a normal release because caps were removed.
+  assert.equal(byNonce['3'].state, 'manual_review');
+  assert.equal(byNonce['3'].payload, null);
+  assert.match(byNonce['3'].manualReason, /amount is not a positive integer/);
+  assert.equal(byNonce['5'].state, 'pending');
+  assert.ok(byNonce['5'].payload);
   assert.match(byNonce['0'].manualReason, /vault/);
   assert.equal(byNonce['4'].state, 'pending');
   assert.ok(byNonce['4'].payload);
@@ -714,7 +720,7 @@ test('BR2-6/L-6: pollBurns holds zero or malformed amounts for manual_review, no
   const fakeEvm = {
     getChainId: async () => 84532,
     getBlock: async () => ({ number: 20n }),
-    getContractEvents: async () => [mk(0, 0n), mk(1, 100n * 10n ** 18n + 1n), mk(2, 10n ** 18n), mk(3, 'bad')],
+    getContractEvents: async () => [mk(0, 0n), mk(1, 1n << 128n), mk(2, 10n ** 18n), mk(3, 'bad'), mk(4, 100n * 10n ** 18n + 1n)],
   };
   await pollBurns(fakeEvm);
   const byNonce = Object.fromEntries(Object.values(state.releases).map((r) => [r.burnNonce, r]));
@@ -723,11 +729,13 @@ test('BR2-6/L-6: pollBurns holds zero or malformed amounts for manual_review, no
     assert.equal(byNonce[n].payload, null);
   }
   // Round 6: an amount above the old 100 BBC cap is released normally.
-  for (const n of ['1', '2']) assert.equal(byNonce[n].state, 'pending', 'nonce ' + n);
+  assert.equal(byNonce['1'].state, 'manual_review');
+  assert.equal(byNonce['1'].payload, null);
+  for (const n of ['2', '4']) assert.equal(byNonce[n].state, 'pending', 'nonce ' + n);
   // An amount that does not fit the vault u128 field cannot be encoded and is held.
   state.evmNext = 10;
-  await pollBurns({ ...fakeEvm, getContractEvents: async () => [mk(4, 1n << 128n)] });
-  const big = Object.values(state.releases).find((r) => r.burnNonce === '4');
+  await pollBurns({ ...fakeEvm, getContractEvents: async () => [mk(5, 1n << 128n)] });
+  const big = Object.values(state.releases).find((r) => r.burnNonce === '5');
   assert.equal(big.state, 'manual_review');
   assert.equal(big.payload, null);
 });
@@ -810,4 +818,39 @@ test('BR1-9: receipt lookup RPC error is unknown (no replacement); intent persis
   assert.equal(replaced.status, 'replaced');
   assert.equal(replaced.nonce, 3);
   assert.equal(persisted[0].status, 'sending');
+});
+
+
+test('unified: relayer wind-down guard signs only claims below the cutoff and fails closed', async () => {
+  const active = Buffer.alloc(17);
+  active[0] = 1;
+  active.writeBigUInt64LE(2n, 1);
+  active.writeBigUInt64LE(101n, 9);
+  let output = active.toString('hex');
+  globalThis.fetch = async (url, init) => {
+    const { method, params } = JSON.parse(init.body);
+    if (method === 'bbc_call' && params.entry === 'wind_down') {
+      const body = { jsonrpc: '2.0', id: 1, result: { ok: true, output, error: null } };
+      const text = JSON.stringify(body);
+      return { ok: true, status: 200, headers: { get: () => null }, text: async () => text, json: async () => body };
+    }
+    return defaultFetch(url, init);
+  };
+  try {
+    reset();
+    pages = [{ items: [log(0), log(1), log(2), log(3)], next_cursor: null }];
+    await poll();
+    assert.deepEqual(Object.values(state.claims).map((c) => c.lockNonce).sort(), ['0', '1']);
+    for (const bad of ['00', '02' + '00'.repeat(16)]) {
+      reset();
+      output = bad;
+      pages = [{ items: [log(0)], next_cursor: null }];
+      await assert.rejects(poll(), /refusing claim/);
+      assert.equal(Object.keys(state.claims).length, 0);
+      assert.equal(state.next, 100);
+    }
+  } finally {
+    globalThis.fetch = defaultFetch;
+    reset();
+  }
 });

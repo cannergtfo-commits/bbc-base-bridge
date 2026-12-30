@@ -27,9 +27,9 @@ mainnet deploys, no hosting, no funds. Private repo.
 - Pause / unpause by 2-of-3 operator vote. Votes are keyed by kind and an epoch that increases on
   every pause or unpause, so votes from an earlier cycle never carry over. While paused, `lock` and
   `release` are refused (pending release votes are kept and can finish after unpause).
-- Per-tx release cap 100 BBC (`MAX_RELEASE`, equals token `MAX_BURN` and `MAX_CLAIM`).
-- Daily release cap 1,000 BBC (`DAILY_RELEASE_LIMIT`, equals token `DAILY_MINT_LIMIT`). A day is
-  `block_height / 2,880` (24 h of 30 s blocks), so it does not depend on miner timestamps.
+- Wind-down starts off. The guardian or timelock enters it with enterWindDown(cutoffNonce). Wind-down is one-way; there is no exit. Only the timelock can raise the cutoff, using the helper to ensure it never exceeds the vault cutoff. Earlier locks remain claimable, and burns bypass the emergency burn limit unless the token is paused.
+- Vault source is the reviewed r6 vault: cw/hardening-r6 at 2347942, approved by the head of security.
+- No per-transaction or daily caps. Base token emergency rate limits are off by default; the guardian can enable or tighten them, and only the timelock can loosen or disable them.
 - Kept: one release per burn id, release votes keyed by the hash of the whole 80-byte proposal,
   value rejected on release.
 - Added: a repeated vote by the same operator is rejected; placeholder or duplicate compiled-in

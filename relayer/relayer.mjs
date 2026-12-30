@@ -19,6 +19,7 @@ import {
 import { privateKeyToAccount } from 'viem/accounts';
 import { Wallet } from 'ethers';
 import { decodeBbcAddress } from './bech32m.mjs';
+import { decodeWindDownStatus } from './wind-down.mjs';
 import {
   WRAPPED_BBC_ABI,
   EIP712_TYPES,
@@ -346,6 +347,43 @@ export function computeBurnId(burnNonce) {
   );
 }
 
+// Wind-down view: active u8 | cutoff_nonce u64 LE | cutoff_height u64 LE.
+// Read fresh before signing; never treat an unreadable or malformed view as inactive.
+export async function readWindDown() {
+  try {
+    const view = await rpc('bbc_call', {
+      address: vaultAddr,
+      entry: 'wind_down',
+      args: '',
+      gas_limit: 1_000_000,
+    });
+    if (!view || view.ok !== true || (view.error !== undefined && view.error !== null)) {
+      throw new Error('vault wind_down view unavailable: ' + (view?.error ?? 'malformed response'));
+    }
+    if (typeof view.output !== 'string' || !/^(0x)?[0-9a-fA-F]{34}$/.test(view.output)) {
+      throw new Error('vault wind_down view returned malformed output');
+    }
+    const b = Buffer.from(strip0x(view.output), 'hex');
+    const active = b[0];
+    const cutoffNonce = b.readBigUInt64LE(1);
+    const cutoffHeight = b.readBigUInt64LE(9);
+    if (active !== 0 && active !== 1) throw new Error('vault wind_down view returned invalid active flag');
+    if (active === 0 && (cutoffNonce !== 0n || cutoffHeight !== 0n)) {
+      throw new Error('vault wind_down view returned inconsistent inactive state');
+    }
+    return { active: active === 1, cutoffNonce, cutoffHeight };
+  } catch (e) {
+    throw new Error('refusing claim: cannot read vault wind_down view: ' + e.message, { cause: e });
+  }
+}
+
+function allowedByWindDown(view, lockNonce) {
+  if (!view.active) return true;
+  if (typeof lockNonce === 'bigint') return lockNonce >= 0n && lockNonce < view.cutoffNonce;
+  if (typeof lockNonce !== 'string' || !/^(0|[1-9][0-9]*)$/.test(lockNonce)) return false;
+  return BigInt(lockNonce) < view.cutoffNonce;
+}
+
 async function sign(log, target = state.claims) {
   const d = Buffer.from(strip0x(log.data), 'hex');
   if (typeof log.contract !== 'string' || log.contract.toLowerCase() !== vaultAddr) return;
@@ -379,6 +417,15 @@ async function sign(log, target = state.claims) {
     amount: String(amount),
     height: log.height ?? null,
   };
+
+  const windDown = await readWindDown();
+  if (!allowedByWindDown(windDown, lockNonce)) {
+    console.error(
+      'refusing to sign claim ' + claimId + ': wind-down is active and lockNonce ' +
+      lockNonce + ' >= cutoff_nonce ' + windDown.cutoffNonce,
+    );
+    return;
+  }
 
   const signature = await account.signTypedData({
     domain: claimDomain(EVM_CHAIN_ID, TOKEN_ADDR),
@@ -445,6 +492,17 @@ async function poll() {
     // succeeded, so a malformed log mid-range leaves nothing visible in state.claims.
     const staged = {};
     for (const log of rangeLogs) await sign(log, staged);
+    // Wind-down may have completed while this range was being signed.
+    if (Object.keys(staged).length) {
+      const windDown = await readWindDown();
+      for (const [id, claim] of Object.entries(staged)) {
+        if (!allowedByWindDown(windDown, claim.lockNonce)) {
+          console.error('discarding claim ' + id + ': lockNonce ' + claim.lockNonce +
+            ' >= wind-down cutoff_nonce ' + windDown.cutoffNonce);
+          delete staged[id];
+        }
+      }
+    }
     Object.assign(state.claims, staged);
     state.next = to + 1;
     save();
@@ -937,6 +995,12 @@ async function submitClaims(client = evm, wallet = evmWallet) {
     const sub = state.submissions[claim.claimId];
     if (sub?.status === 'confirmed' || sub?.status === 'already_claimed') continue;
 
+    const windDown = await readWindDown();
+    if (!allowedByWindDown(windDown, claim.lockNonce)) {
+      console.error('refusing to submit claim ' + claim.claimId + ': wind-down cutoff');
+      continue;
+    }
+
     const sigs = [claim.signature];
     for (const url of peerUrls) {
       try {
@@ -1024,6 +1088,35 @@ if (isMain) {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       return res.end(cachedHtml);
     }
+    if (urlPath === '/wind-down') {
+      void (async () => {
+      try {
+        const info = await rpc('bbc_chainInfo');
+        assertPinnedChain(info);
+        const view = await rpc('bbc_call', { address: vaultAddr, entry: 'wind_down', args: '', gas_limit: 1_000_000 });
+        if (!view || view.ok !== true) throw new Error('vault wind_down view unavailable');
+        const d = decodeWindDownStatus(view.output);
+        const rec = info.finality?.recommended_confirmations;
+        if (!Number.isSafeInteger(rec) || rec <= 0 || !Number.isSafeInteger(info.best_height)) throw new Error('BBC finality information unavailable');
+        const required = Math.max(120, BBC_MIN_CONFIRMATIONS, rec);
+        const confirmations = d.active ? info.best_height - Number(d.cutoffHeight) + 1 : 0;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({
+          vault: vaultAddr,
+          active: d.active,
+          cutoffNonce: d.cutoffNonce.toString(),
+          cutoffHeight: d.cutoffHeight.toString(),
+          confirmations,
+          requiredConfirmations: required,
+          finalized: d.active && confirmations >= required && info.finality?.reorg_guard_enforced === true,
+        }));
+      } catch (e) {
+        res.writeHead(503, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ error: e.message }));
+      }
+      })();
+      return;
+    }
     if (urlPath === '/status') {
       const allReleases = Object.values(state.releases);
       res.writeHead(200, legacyCorsHeaders(urlPath, req.headers.origin));
@@ -1065,8 +1158,20 @@ if (isMain) {
         res.writeHead(400, legacyCorsHeaders(urlPath, req.headers.origin));
         return res.end(JSON.stringify({ error: 'invalid evm address' }));
       }
-      res.writeHead(200, legacyCorsHeaders(urlPath, req.headers.origin));
-      return res.end(JSON.stringify(Object.values(state.claims).filter((c) => c.to.toLowerCase() === who)));
+      const claims = Object.values(state.claims).filter((c) => c.to.toLowerCase() === who);
+      if (!claims.length) {
+        res.writeHead(200, legacyCorsHeaders(urlPath, req.headers.origin));
+        return res.end(JSON.stringify([]));
+      }
+      readWindDown().then((windDown) => {
+        res.writeHead(200, legacyCorsHeaders(urlPath, req.headers.origin));
+        res.end(JSON.stringify(claims.filter((c) => allowedByWindDown(windDown, c.lockNonce))));
+      }).catch((e) => {
+        console.error(e.message);
+        res.writeHead(503, legacyCorsHeaders(urlPath, req.headers.origin));
+        res.end(JSON.stringify({ error: 'cannot read vault wind_down view; claims withheld' }));
+      });
+      return;
     }
     res.writeHead(404, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ error: 'not found' }));
