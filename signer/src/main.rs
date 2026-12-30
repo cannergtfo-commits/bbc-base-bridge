@@ -23,7 +23,8 @@
 //! writable by group/other (mode 0600 or stricter) on Unix.
 //!
 //! Machine-readable stdout lines for the relayer (RELEASE_CMD):
-//! `txid <hex>` (signed txid, printed before broadcast), `valid_until <height>`,
+//! `txid <hex>` (printed only immediately before a broadcast is attempted), `valid_until <height>`,
+//! `broadcast none` (this invocation did not broadcast; the relayer may retry next loop),
 //! `release_status confirmed|already_released|pending|failed|dry_run|rejected`.
 //!
 //! Secrets are read from files only, never from argv, and are never printed. Output is the
@@ -723,6 +724,47 @@ fn prebroadcast_release_check(
     }
 }
 
+enum SendError {
+    AlreadyReleased,
+    Unsent(i32, String),
+    Broadcast(String),
+}
+
+/// Round 3: re-check released(burn_id) immediately before broadcasting a release vote.
+/// R3-S1: tracking lines are printed only after that check passes, right before the broadcast.
+fn prebroadcast_send(
+    url: &str,
+    vault: &str,
+    (entry, burn_id_hex): (&str, &str),
+    min_confs: u64,
+    (txid, valid_until): (&str, u64),
+    out: &mut dyn Write,
+    broadcast: impl FnOnce() -> Result<Value, String>,
+) -> Result<(), SendError> {
+    let output = |result: std::io::Result<()>| {
+        result.map_err(|e| SendError::Unsent(4, format!("cannot write signer output: {e}")))
+    };
+    if entry == "release" {
+        match prebroadcast_release_check(url, vault, burn_id_hex, min_confs) {
+            Ok(PreBroadcast::Send) => {}
+            Ok(PreBroadcast::AlreadyReleased) => return Err(SendError::AlreadyReleased),
+            Ok(PreBroadcast::ReleasedUnconfirmed) => {
+                output(writeln!(out, "broadcast none\nrelease_status pending"))?;
+                return Err(SendError::Unsent(
+                    EXIT_PENDING,
+                    "released view is positive but no confirmed VaultReleased yet; not broadcasting, retry later".into(),
+                ));
+            }
+            Err(e) => {
+                output(writeln!(out, "broadcast none\nrelease_status pending"))?;
+                return Err(SendError::Unsent(4, format!("not broadcasting: {e}")));
+            }
+        }
+    }
+    output(writeln!(out, "txid {txid}\nvalid_until {valid_until}").and_then(|()| out.flush()))?;
+    broadcast().map(|_| ()).map_err(SendError::Broadcast)
+}
+
 enum Outcome {
     Confirmed,
     AlreadyReleased,
@@ -931,9 +973,6 @@ fn main() {
     let signed =
         sign::sign(&kp, body, &genesis, include_pk).unwrap_or_else(|_| fail(2, "signing failed"));
     let raw = hex::encode(signed.to_canonical_bytes());
-    println!("txid {txid}");
-    println!("valid_until {valid_until}");
-
     let sim = rpc(&url, "bbc_simulate", json!({"tx": raw})).unwrap_or_else(|e| fail(4, &e));
     let ok = sim.get("ok").and_then(Value::as_bool).unwrap_or(false);
     let status = sim.get("status").and_then(Value::as_str).unwrap_or("");
@@ -954,6 +993,7 @@ fn main() {
                     return;
                 }
                 Released::No | Released::Unknown => {
+                    println!("broadcast none");
                     println!("release_status pending");
                     fail(
                         EXIT_PENDING,
@@ -983,38 +1023,35 @@ fn main() {
     if dry_run {
         println!("release_status dry_run");
         println!(
-            "dry run ok: {} txid {txid} storage_deposit {needed} (nothing sent)",
+            "dry run ok: {} storage_deposit {needed} (nothing sent)",
             call.entry
         );
         // H-1: a dry run must never look like a completed release to the relayer.
         exit(EXIT_DRY_RUN);
     }
-    // Round 3: re-check released(burn_id) immediately before broadcasting a release vote.
-    if call.entry == "release" {
-        match prebroadcast_release_check(&url, &vault_str, &burn_id_hex, min_confs) {
-            Ok(PreBroadcast::Send) => {}
-            Ok(PreBroadcast::AlreadyReleased) => {
-                println!("release_status already_released");
-                println!("already released (confirmed VaultReleased); nothing to do");
-                return;
-            }
-            Ok(PreBroadcast::ReleasedUnconfirmed) => {
-                println!("release_status pending");
-                fail(
-                    EXIT_PENDING,
-                    "released view is positive but no confirmed VaultReleased yet; not broadcasting, retry later",
-                );
-            }
-            Err(e) => {
-                println!("release_status pending");
-                fail(4, &format!("not broadcasting: {e}"));
-            }
+    // R3-S1: txid and valid_until are printed only when a broadcast is attempted.
+    let sent = prebroadcast_send(
+        &url,
+        &vault_str,
+        (call.entry, burn_id_hex.as_str()),
+        min_confs,
+        (&txid, valid_until),
+        &mut std::io::stdout().lock(),
+        || rpc(&url, "bbc_sendRawTransaction", json!({"tx": raw})),
+    );
+    match sent {
+        Ok(()) => {}
+        Err(SendError::AlreadyReleased) => {
+            println!("release_status already_released");
+            println!("already released (confirmed VaultReleased); nothing to do");
+            return;
         }
-    }
-    if let Err(e) = rpc(&url, "bbc_sendRawTransaction", json!({"tx": raw})) {
-        // The node may have accepted it anyway; report pending so the caller tracks txid.
-        println!("release_status pending");
-        fail(EXIT_PENDING, &format!("broadcast failed: {e}"));
+        Err(SendError::Unsent(code, message)) => fail(code, &message),
+        Err(SendError::Broadcast(e)) => {
+            // The node may have accepted it anyway; report pending so the caller tracks txid.
+            println!("release_status pending");
+            fail(EXIT_PENDING, &format!("broadcast failed: {e}"));
+        }
     }
     println!("sent {} txid {txid}", call.entry);
 
@@ -1727,5 +1764,64 @@ mod tests {
             let n = chain_with_release(None, Some(legacy));
             assert!(run(&n).is_err(), "{legacy}");
         }
+    }
+
+    #[test]
+    fn r3s1_shallow_release_prints_no_txid_and_reorg_out_then_broadcasts() {
+        let c = dyn_chain(true, Some(49_998));
+        let n = dyn_node(c.clone(), |_, _, _| {});
+        let burn = "aa".repeat(32);
+        let txid = "bb".repeat(32);
+        let broadcasts = std::cell::Cell::new(0);
+        let run = |ambiguous: bool| {
+            let mut out = Vec::new();
+            let result = prebroadcast_send(
+                &n.url,
+                "bbc1vault",
+                ("release", &burn),
+                120,
+                (&txid, 50_500),
+                &mut out,
+                || {
+                    broadcasts.set(broadcasts.get() + 1);
+                    if ambiguous {
+                        Err("broadcast response lost".into())
+                    } else {
+                        Ok(json!({}))
+                    }
+                },
+            );
+            (result, String::from_utf8(out).unwrap())
+        };
+
+        // Shallow release: exit 5 without txid or valid_until, and no broadcast.
+        let (result, out) = run(false);
+        assert!(matches!(result, Err(SendError::Unsent(EXIT_PENDING, _))));
+        assert_eq!(out, "broadcast none\nrelease_status pending\n");
+        assert_eq!(broadcasts.get(), 0);
+
+        // A deep release: already released, still nothing identifying a transaction.
+        c.lock().unwrap().log_at = Some(10);
+        let (result, out) = run(false);
+        assert!(matches!(result, Err(SendError::AlreadyReleased)));
+        assert_eq!(out, "");
+        assert_eq!(broadcasts.get(), 0);
+
+        // The shallow release disappears in a reorg: the next run broadcasts.
+        {
+            let mut c = c.lock().unwrap();
+            c.released = false;
+            c.log_at = None;
+            c.id_salt = 1;
+        }
+        let (result, out) = run(false);
+        assert!(result.is_ok());
+        assert_eq!(out, format!("txid {txid}\nvalid_until 50500\n"));
+        assert_eq!(broadcasts.get(), 1);
+
+        // An ambiguous broadcast error keeps the tracking lines.
+        let (result, out) = run(true);
+        assert!(matches!(result, Err(SendError::Broadcast(_))));
+        assert_eq!(out, format!("txid {txid}\nvalid_until 50500\n"));
     }
 }

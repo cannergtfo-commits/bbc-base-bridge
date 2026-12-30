@@ -115,7 +115,7 @@ Fixed windows also allow up to 2x the daily cap across a day boundary (L-2).
 0 confirmed (or confirmed already released) · 2 bad input/config · 3 simulation refused ·
 4 RPC failure · 5 pending (track the printed txid) · 6 included but failed (retryable) ·
 10 dry run, nothing sent · 11 pause/unpause or `--manual` release without `--yes`.
-Stdout lines: `txid <hex>`, `valid_until <height>`, `release_status <status>`.
+Stdout lines: `txid <hex>` and `valid_until <height>` (printed only immediately before a broadcast is attempted), `broadcast none` (unsent pending result), `release_status <status>`.
 
 ## BBC-side review fixes, round 2
 
