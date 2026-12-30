@@ -219,6 +219,7 @@ const defaultState = () => ({
   claims: {},
   releases: {},
   submissions: {},
+  windDownDeferred: {},
 });
 const state = fs.existsSync(file)
   ? { ...defaultState(), ...JSON.parse(fs.readFileSync(file, 'utf8')) }
@@ -371,7 +372,21 @@ export async function readWindDown() {
     if (active === 0 && (cutoffNonce !== 0n || cutoffHeight !== 0n)) {
       throw new Error('vault wind_down view returned inconsistent inactive state');
     }
-    return { active: active === 1, cutoffNonce, cutoffHeight };
+    // U7-1: bbc_call reads the tip, so a wind-down younger than the confirmation
+    // depth is not final. Refusals based on it are kept and rechecked.
+    const info = await rpc('bbc_chainInfo');
+    assertPinnedChain(info);
+    if (!Number.isSafeInteger(info.best_height) || info.best_height < 0) {
+      throw new Error('bbc_chainInfo: best_height is not a non-negative integer');
+    }
+    const rec = info.finality?.recommended_confirmations;
+    if (rec !== undefined && (!Number.isSafeInteger(rec) || rec < 0)) {
+      throw new Error('bbc_chainInfo: recommended_confirmations is not a non-negative integer');
+    }
+    const required = Math.max(120, BBC_MIN_CONFIRMATIONS, rec ?? 0);
+    const confirmations = active === 1 ? info.best_height - Number(cutoffHeight) + 1 : 0;
+    const finalized = active === 1 && confirmations >= required && info.finality?.reorg_guard_enforced === true;
+    return { active: active === 1, cutoffNonce, cutoffHeight, finalized };
   } catch (e) {
     throw new Error('refusing claim: cannot read vault wind_down view: ' + e.message, { cause: e });
   }
@@ -420,12 +435,23 @@ async function sign(log, target = state.claims) {
 
   const windDown = await readWindDown();
   if (!allowedByWindDown(windDown, lockNonce)) {
+    if (!windDown.finalized) {
+      state.windDownDeferred ??= {};
+      state.windDownDeferred[claimId] = log;
+      console.error(
+        'deferring claim ' + claimId + ': wind-down is not final and lockNonce ' +
+        lockNonce + ' >= cutoff_nonce ' + windDown.cutoffNonce,
+      );
+      return;
+    }
+    if (state.windDownDeferred) delete state.windDownDeferred[claimId];
     console.error(
       'refusing to sign claim ' + claimId + ': wind-down is active and lockNonce ' +
       lockNonce + ' >= cutoff_nonce ' + windDown.cutoffNonce,
     );
     return;
   }
+  if (state.windDownDeferred) delete state.windDownDeferred[claimId];
 
   const signature = await account.signTypedData({
     domain: claimDomain(EVM_CHAIN_ID, TOKEN_ADDR),
@@ -450,6 +476,24 @@ export function assertPinnedChain(info) {
   }
 }
 
+async function recheckDeferredClaims() {
+  const deferred = state.windDownDeferred;
+  if (!deferred || !Object.keys(deferred).length) return;
+  const staged = {};
+  for (const log of Object.values(deferred)) await sign(log, staged);
+  if (Object.keys(staged).length) {
+    const windDown = await readWindDown();
+    for (const [id, claim] of Object.entries(staged)) {
+      if (!allowedByWindDown(windDown, claim.lockNonce)) {
+        if (windDown.finalized && state.windDownDeferred) delete state.windDownDeferred[id];
+        delete staged[id];
+      }
+    }
+  }
+  Object.assign(state.claims, staged);
+  save();
+}
+
 async function poll() {
   const info = await rpc('bbc_chainInfo');
   assertPinnedChain(info);
@@ -466,6 +510,7 @@ async function poll() {
   // M-2: never fewer than 120 confirmations, whatever the node recommends.
   const requiredConfs = Math.max(120, BBC_MIN_CONFIRMATIONS, rec ?? 0);
   const safe = info.best_height - requiredConfs;
+  await recheckDeferredClaims();
   while (state.next <= safe) {
     const to = Math.min(state.next + 999, safe);
     // M-1: Buffer ALL pages for [state.next, to] before signing/committing any claim.
@@ -497,8 +542,18 @@ async function poll() {
       const windDown = await readWindDown();
       for (const [id, claim] of Object.entries(staged)) {
         if (!allowedByWindDown(windDown, claim.lockNonce)) {
-          console.error('discarding claim ' + id + ': lockNonce ' + claim.lockNonce +
-            ' >= wind-down cutoff_nonce ' + windDown.cutoffNonce);
+          if (!windDown.finalized) {
+            const source = rangeLogs.find((log) => computeClaimId('0x' + strip0x(log.txid), log.index) === id);
+            if (source) {
+              state.windDownDeferred ??= {};
+              state.windDownDeferred[id] = source;
+            }
+            console.error('deferring claim ' + id + ': lockNonce ' + claim.lockNonce +
+              ' >= wind-down cutoff_nonce ' + windDown.cutoffNonce + ' before wind-down is final');
+          } else {
+            console.error('discarding claim ' + id + ': lockNonce ' + claim.lockNonce +
+              ' >= wind-down cutoff_nonce ' + windDown.cutoffNonce);
+          }
           delete staged[id];
         }
       }

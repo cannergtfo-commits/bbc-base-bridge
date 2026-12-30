@@ -73,6 +73,7 @@ let logs, view, calls, reads;
 beforeEach(() => {
   state.next = 100;
   state.claims = {};
+  state.windDownDeferred = {};
   state.releases = {};
   state.submissions = {};
   logs = [];
@@ -149,7 +150,7 @@ test('wind-down before any lock: cutoff zero refuses every claim', async () => {
 test('wind-down decodes the full u64 range without losing precision', async () => {
   const cutoff = (1n << 64n) - 2n;
   set(encoded(1, cutoff, 700));
-  assert.deepEqual(await readWindDown(), { active: true, cutoffNonce: cutoff, cutoffHeight: 700n });
+  assert.deepEqual(await readWindDown(), { active: true, cutoffNonce: cutoff, cutoffHeight: 700n, finalized: false });
   logs = [log(cutoff - 1n), log(cutoff), log(cutoff + 1n)];
   await poll();
   assert.deepEqual(nonces(), [String(cutoff - 1n)]);
@@ -310,4 +311,35 @@ test('HTTP claims endpoint filters stored claims and returns 503 when the view i
   r = await get();
   assert.equal(r.status, 200);
   assert.equal((await r.json()).length, 2);
+});
+
+test('U7-1: a claim refused by an unfinalized wind-down is signed after that wind-down is reorged out', async () => {
+  state.windDownDeferred = {};
+  // cutoff height 350 at tip 400 is only 51 confirmations deep.
+  set(encoded(1, 2, 350));
+  logs = [log(0), log(1), log(2)];
+  await poll();
+  assert.deepEqual(nonces(), ['0', '1']);
+  assert.equal(Object.keys(state.windDownDeferred).length, 1);
+  assert.equal(state.next, 281);
+
+  // The unfinalized wind-down is reorged out. The cursor has already advanced,
+  // so the deferred lock must be signed on the next poll.
+  set(OFF);
+  logs = [];
+  await poll();
+  assert.deepEqual(nonces(), ['0', '1', '2']);
+  assert.equal(Object.keys(state.windDownDeferred).length, 0);
+});
+
+test('U7-1: a claim refused by a finalized wind-down stays refused', async () => {
+  state.windDownDeferred = {};
+  set(encoded(1, 2, 150));
+  logs = [log(0), log(2)];
+  await poll();
+  assert.deepEqual(nonces(), ['0']);
+  assert.equal(Object.keys(state.windDownDeferred ?? {}).length, 0);
+  logs = [];
+  await poll();
+  assert.deepEqual(nonces(), ['0']);
 });
