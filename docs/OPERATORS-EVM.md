@@ -18,8 +18,8 @@
 
 ### Mitigating Correlated 2-of-3 Failure (`H-4`)
 - **Independent Base RPCs:** Each operator uses a different primary Base RPC provider so a single compromised/stale RPC cannot spoof finalized `Burned` events to 2 operators simultaneously.
-- **Host & Credential Isolation:** Distinct OS accounts, no shared SSH keys between <OPERATOR_2_HOST>, <OPERATOR_3_HOST>, and cloud server, and no shared synced folders (OneDrive/Dropbox/git) containing keys or `state.json`.
-- **Honest Trust-Model Disclosure:** Because <OPERATOR_2_HOST> and <OPERATOR_3_HOST> share a home LAN and all three hosts are user-operated, this is a **single-owner 2-of-3** deployment at launch. Public UI/docs must state this plainly; bringing on 1–2 independent external co-signers is recommended before raising caps above beta levels.
+- **Host & Credential Isolation:** Distinct OS accounts, no shared SSH keys between the three operator hosts, and no shared synced folders (OneDrive/Dropbox/git) containing keys or `state.json`.
+- **Honest Trust-Model Disclosure:** Because two operator hosts share a local network and all three hosts are user-operated, this is a **single-owner 2-of-3** deployment at launch. Public UI/docs must state this plainly; bringing on 1–2 independent external co-signers is recommended before raising caps above beta levels.
 
 ---
 
