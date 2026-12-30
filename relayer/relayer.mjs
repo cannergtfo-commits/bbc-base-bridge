@@ -67,6 +67,21 @@ if (!['require', 'allow-with-min-confs'].includes(REORG_GUARD_POLICY)) {
 }
 if (!Number.isFinite(BBC_MIN_CONFIRMATIONS)) throw new Error('bad BBC_MIN_CONFIRMATIONS');
 
+// Round 5: stagger the first release attempt by operator index so the three operators do not
+// all broadcast into the same BBC block (the third vote would revert once two votes landed).
+// Operator index 0 goes immediately; index i waits i * STAGGER_BLOCKS BBC blocks after this
+// relayer first saw the burn as Base-finalized. Only the first attempt is delayed.
+function boundedIntEnv(name, fallback, min, max) {
+  const raw = env[name];
+  if (raw === undefined || raw === '') return fallback;
+  if (!/^[0-9]+$/.test(raw)) throw new Error(name + ' must be an integer from ' + min + ' to ' + max);
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < min || n > max) throw new Error(name + ' must be an integer from ' + min + ' to ' + max);
+  return n;
+}
+const STAGGER_BLOCKS = boundedIntEnv('STAGGER_BLOCKS', 3, 0, 5);
+const OPERATOR_INDEX = boundedIntEnv('OPERATOR_INDEX', 0, 0, 2);
+
 // Release states (H-1). Only `confirmed` and `final_already_released` are done.
 export const RELEASE_STATES = ['pending', 'sent', 'confirmed', 'failed_retryable', 'final_already_released'];
 const DONE_STATES = new Set(['confirmed', 'final_already_released']);
@@ -403,6 +418,7 @@ async function fetchBurnLogsChunked(client, fromBlock, toBlock, initialStep = 50
 }
 
 async function pollBurns(client = evm) {
+  staggerAnchorCache = undefined;
   if ((await client.getChainId()) !== EVM_CHAIN_ID) {
     throw new Error('EVM_RPC is on the wrong chain');
   }
@@ -420,7 +436,15 @@ async function pollBurns(client = evm) {
       throw new Error('Burned event burnId mismatch for nonce ' + args.burnNonce);
     }
     const key = expectedId.toLowerCase();
-    if (state.releases[key]) continue;
+    if (state.releases[key]) {
+      // Round 5: fill in a missing stagger anchor once (records from older relayers).
+      const old = state.releases[key];
+      if (old.payload && !Number.isSafeInteger(old.staggerBbcHeight) && (old.attempts || 0) === 0) {
+        const h = await staggerAnchorHeight();
+        if (h !== null) old.staggerBbcHeight = h;
+      }
+      continue;
+    }
     // BR2-6: no silent skip here. Out-of-range amounts fall through to the manual_review
     // check below, so operators are alerted instead of the burn disappearing.
 
@@ -455,6 +479,8 @@ async function pollBurns(client = evm) {
       continue;
     }
 
+    const staggerBbcHeight = await staggerAnchorHeight();
+
     const le16 = Buffer.from(args.amount.toString(16).padStart(32, '0'), 'hex').reverse().toString('hex');
     state.releases[key] = {
       burnNonce: String(args.burnNonce),
@@ -470,10 +496,28 @@ async function pollBurns(client = evm) {
       receiptStatus: null,
       submitted: false,
       attempts: 0,
+      ...(staggerBbcHeight !== null ? { staggerBbcHeight } : {}),
     };
   }
   state.evmNext = finalizedHeight + 1;
   save();
+}
+
+// Round 5: BBC tip height when a burn is first seen as Base-finalized. Cached per pollBurns
+// call. Returns null if the height cannot be read; the anchor is then set on a later poll or
+// on the first submit pass, and the stagger is never allowed to block a release for good.
+let staggerAnchorCache;
+async function staggerAnchorHeight() {
+  if (staggerAnchorCache !== undefined) return staggerAnchorCache;
+  try {
+    const info = await rpc('bbc_chainInfo');
+    assertPinnedChain(info);
+    staggerAnchorCache = Number.isSafeInteger(info.best_height) && info.best_height >= 0 ? info.best_height : null;
+  } catch (e) {
+    console.warn('release stagger: cannot read BBC height for the stagger anchor:', e.message);
+    staggerAnchorCache = null;
+  }
+  return staggerAnchorCache;
 }
 
 // Normalise records written by older relayer versions (submitted: true/false).
@@ -702,6 +746,9 @@ async function submit() {
     if (!r.payload) continue;
     r.releaseTxids = r.releaseTxids || [];
 
+    // Round 5: delay only this operator's first attempt for this burn.
+    if (await staggerHolds(r, st)) continue;
+
     if (st === 'sent') {
       try {
         st = await checkSentRelease(r);
@@ -772,6 +819,38 @@ async function submit() {
     save();
     if (!DONE_STATES.has(r.state)) console.error('release', r.burnNonce, r.state, r.lastError ?? '');
   }
+}
+
+// Round 5: true while this operator must keep waiting before its first release attempt.
+// The stagger never applies once an attempt was made (attempts > 0), a txid is tracked, or
+// the record is `sent`, so retries are never delayed. If the BBC height cannot be read, or
+// the chain is more than STAGGER_MAX_ROLLBACK blocks below the anchor (a deep reorg or a
+// replaced node), the operator proceeds instead of waiting.
+const STAGGER_MAX_ROLLBACK = 120;
+async function staggerHolds(r, st) {
+  const wait = OPERATOR_INDEX * STAGGER_BLOCKS;
+  if (wait === 0) return false;
+  if ((r.attempts || 0) > 0 || r.releaseTxids.length > 0 || st === 'sent') return false;
+  let best;
+  try {
+    const info = await rpc('bbc_chainInfo');
+    assertPinnedChain(info);
+    if (!Number.isSafeInteger(info.best_height) || info.best_height < 0) throw new Error('bad best_height');
+    best = info.best_height;
+  } catch (e) {
+    console.warn('release', r.burnNonce, 'stagger: cannot read BBC height; not delaying:', e.message);
+    return false;
+  }
+  if (!Number.isSafeInteger(r.staggerBbcHeight) || r.staggerBbcHeight < 0) {
+    r.staggerBbcHeight = best;
+    save();
+  }
+  if (best < r.staggerBbcHeight - STAGGER_MAX_ROLLBACK) {
+    console.warn('release', r.burnNonce, 'stagger: BBC height far below the anchor; not delaying');
+    return false;
+  }
+  if (best >= r.staggerBbcHeight + wait) return false;
+  return true;
 }
 
 // CW-3: unresolved manual_review burns hold user funds until two operators resolve them.
