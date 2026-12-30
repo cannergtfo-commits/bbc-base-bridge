@@ -343,3 +343,115 @@ test('U7-1: a claim refused by a finalized wind-down stays refused', async () =>
   await poll();
   assert.deepEqual(nonces(), ['0']);
 });
+
+
+const diskState = () => JSON.parse(fs.readFileSync(config.STATE_FILE, 'utf8'));
+const deferredLogs = (o) => Object.values(o ?? {});
+
+async function deferTwoClaims() {
+  set(encoded(1, 2, 350));
+  logs = [log(0), log(2), log(3)];
+  await poll();
+  assert.deepEqual(nonces(), ['0']);
+  assert.equal(deferredLogs(state.windDownDeferred).length, 2);
+  logs = [];
+}
+
+async function restartPoll(currentView) {
+  const restartFile = path.join(dir, 'restart-' + Date.now() + '-' + Math.random().toString(16).slice(2) + '.json');
+  fs.copyFileSync(config.STATE_FILE, restartFile);
+  const script = [
+    "const view = JSON.parse(process.env.TEST_VIEW);",
+    "globalThis.fetch = async (_url, init) => {",
+    "  const { method, params } = JSON.parse(init.body);",
+    "  let result;",
+    "  if (method === 'bbc_chainInfo') result = { chain_id: 3149922307, genesis_id: '9e'.repeat(32), best_height: 400, finality: { reorg_guard_enforced: true, recommended_confirmations: 120 } };",
+    "  else if (method === 'bbc_getLogs') result = { items: [], next_cursor: null };",
+    "  else if (method === 'bbc_call' && params.entry === 'wind_down') result = view;",
+    "  else throw new Error('unexpected ' + method);",
+    "  return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result }), { status: 200, headers: { 'content-type': 'application/json' } });",
+    "};",
+    "console.error = () => {};",
+    "const r = await import(process.env.TEST_MODULE);",
+    "const before = Object.keys(r.state.windDownDeferred).length;",
+    "await r.poll();",
+    "process.stdout.write(JSON.stringify({ before, claims: Object.values(r.state.claims).map(c => c.lockNonce).sort(), deferred: Object.keys(r.state.windDownDeferred).length }));",
+    "process.exit(0);",
+  ].join('\n');
+  const { execFile } = await import('node:child_process');
+  try {
+    return await new Promise((resolve, reject) => {
+      execFile(process.execPath, ['--input-type=module', '-e', script], {
+        env: { PATH: process.env.PATH, HOME: dir, ...config, STATE_FILE: restartFile,
+          TEST_VIEW: JSON.stringify(currentView),
+          TEST_MODULE: new URL('./relayer.mjs', import.meta.url).href },
+        timeout: 15000,
+      }, (err, stdout, stderr) => {
+        if (err) return reject(new Error(err.message + '\n' + stderr));
+        try {
+          const saved = JSON.parse(fs.readFileSync(restartFile, 'utf8'));
+          resolve({ ...JSON.parse(stdout), diskDeferred: Object.keys(saved.windDownDeferred).length,
+            diskClaims: Object.values(saved.claims).map((c) => c.lockNonce).sort() });
+        } catch (e) { reject(e); }
+      });
+    });
+  } finally {
+    fs.rmSync(restartFile, { force: true });
+  }
+}
+
+test('U7-1a: deferred claims survive an error on the final recheck read and a restart', async () => {
+  await deferTwoClaims();
+  let n = 0;
+  view = () => (++n <= 2 ? ok(OFF) : response({}, 502));
+  await assert.rejects(poll(), /cannot read vault wind_down view/);
+  assert.equal(n, 3);
+  assert.deepEqual(nonces(), ['0']);
+  assert.equal(deferredLogs(state.windDownDeferred).length, 2);
+  assert.equal(deferredLogs(diskState().windDownDeferred).length, 2);
+
+  const stillWindDown = await restartPoll(encoded(1, 2, 350));
+  assert.deepEqual(stillWindDown, { before: 2, claims: ['0'], deferred: 2, diskDeferred: 2, diskClaims: ['0'] });
+  const recovered = await restartPoll(OFF);
+  assert.deepEqual(recovered, { before: 2, claims: ['0', '2', '3'], deferred: 0, diskDeferred: 0, diskClaims: ['0', '2', '3'] });
+
+  set(OFF);
+  await poll();
+  assert.deepEqual(nonces(), ['0', '2', '3']);
+  assert.equal(deferredLogs(state.windDownDeferred).length, 0);
+  assert.equal(deferredLogs(diskState().windDownDeferred).length, 0);
+});
+
+test('U7-1a: a new non-final wind-down on the final recheck read keeps deferred claims', async () => {
+  await deferTwoClaims();
+  let n = 0;
+  view = () => (++n <= 2 ? ok(OFF) : ok(encoded(1, 2, 390)));
+  await poll();
+  assert.equal(n, 3);
+  assert.deepEqual(nonces(), ['0']);
+  assert.equal(deferredLogs(state.windDownDeferred).length, 2);
+  assert.equal(deferredLogs(diskState().windDownDeferred).length, 2);
+
+  const recovered = await restartPoll(OFF);
+  assert.deepEqual(recovered, { before: 2, claims: ['0', '2', '3'], deferred: 0, diskDeferred: 0, diskClaims: ['0', '2', '3'] });
+
+  set(encoded(1, 2, 150));
+  await poll();
+  assert.deepEqual(nonces(), ['0']);
+  assert.equal(deferredLogs(state.windDownDeferred).length, 0);
+  assert.equal(deferredLogs(diskState().windDownDeferred).length, 0);
+});
+
+test('U7-1a: an error while rechecking a later deferred claim keeps every earlier one', async () => {
+  await deferTwoClaims();
+  let n = 0;
+  view = () => (++n === 1 ? ok(OFF) : response({}, 502));
+  await assert.rejects(poll(), /cannot read vault wind_down view/);
+  assert.deepEqual(nonces(), ['0']);
+  assert.equal(deferredLogs(state.windDownDeferred).length, 2);
+  assert.equal(deferredLogs(diskState().windDownDeferred).length, 2);
+  set(OFF);
+  await poll();
+  assert.deepEqual(nonces(), ['0', '2', '3']);
+  assert.equal(deferredLogs(diskState().windDownDeferred).length, 0);
+});

@@ -399,7 +399,7 @@ function allowedByWindDown(view, lockNonce) {
   return BigInt(lockNonce) < view.cutoffNonce;
 }
 
-async function sign(log, target = state.claims) {
+async function sign(log, target = state.claims, resolved = null) {
   const d = Buffer.from(strip0x(log.data), 'hex');
   if (typeof log.contract !== 'string' || log.contract.toLowerCase() !== vaultAddr) return;
   if (strip0x(log.topic) !== LOCKED_TOPIC || d.length !== 76) return;
@@ -444,15 +444,17 @@ async function sign(log, target = state.claims) {
       );
       return;
     }
-    if (state.windDownDeferred) delete state.windDownDeferred[claimId];
+    if (target === state.claims) {
+      if (state.windDownDeferred) delete state.windDownDeferred[claimId];
+    } else if (resolved) {
+      resolved.add(claimId);
+    }
     console.error(
       'refusing to sign claim ' + claimId + ': wind-down is active and lockNonce ' +
       lockNonce + ' >= cutoff_nonce ' + windDown.cutoffNonce,
     );
     return;
   }
-  if (state.windDownDeferred) delete state.windDownDeferred[claimId];
-
   const signature = await account.signTypedData({
     domain: claimDomain(EVM_CHAIN_ID, TOKEN_ADDR),
     types: EIP712_TYPES,
@@ -461,6 +463,11 @@ async function sign(log, target = state.claims) {
   });
 
   target[claimId] = { ...claim, signer: account.address, signature };
+  if (target === state.claims) {
+    if (state.windDownDeferred) delete state.windDownDeferred[claimId];
+  } else if (resolved) {
+    resolved.add(claimId);
+  }
 }
 
 // H-2 / BR1-2: refuse to work with a node on another BBC chain or genesis.
@@ -476,22 +483,47 @@ export function assertPinnedChain(info) {
   }
 }
 
+// U7-1a: keep deferred claims until this whole recheck commits a final decision:
+// the signed claim is stored, or a finalized wind-down refuses it.
 async function recheckDeferredClaims() {
   const deferred = state.windDownDeferred;
   if (!deferred || !Object.keys(deferred).length) return;
+  const entries = Object.entries(deferred);
   const staged = {};
-  for (const log of Object.values(deferred)) await sign(log, staged);
+  const resolved = new Set();
+  for (const [id, log] of entries) {
+    if (state.claims[id]) {
+      resolved.add(id);
+      continue;
+    }
+    await sign(log, staged, resolved);
+  }
   if (Object.keys(staged).length) {
     const windDown = await readWindDown();
     for (const [id, claim] of Object.entries(staged)) {
       if (!allowedByWindDown(windDown, claim.lockNonce)) {
-        if (windDown.finalized && state.windDownDeferred) delete state.windDownDeferred[id];
         delete staged[id];
+        if (windDown.finalized) {
+          resolved.add(id);
+        } else {
+          resolved.delete(id);
+          deferred[id] = entries.find(([entryId]) => entryId === id)[1];
+        }
       }
     }
   }
+  const beforeDeferred = { ...deferred };
+  const added = Object.keys(staged);
   Object.assign(state.claims, staged);
-  save();
+  for (const id of resolved) delete deferred[id];
+  try {
+    save();
+  } catch (e) {
+    for (const id of added) delete state.claims[id];
+    for (const id of Object.keys(deferred)) delete deferred[id];
+    Object.assign(deferred, beforeDeferred);
+    throw e;
+  }
 }
 
 async function poll() {
@@ -536,13 +568,15 @@ async function poll() {
     // BR1-5: sign into a temporary map and merge only after every log in the range
     // succeeded, so a malformed log mid-range leaves nothing visible in state.claims.
     const staged = {};
-    for (const log of rangeLogs) await sign(log, staged);
+    const resolved = new Set();
+    for (const log of rangeLogs) await sign(log, staged, resolved);
     // Wind-down may have completed while this range was being signed.
     if (Object.keys(staged).length) {
       const windDown = await readWindDown();
       for (const [id, claim] of Object.entries(staged)) {
         if (!allowedByWindDown(windDown, claim.lockNonce)) {
           if (!windDown.finalized) {
+            resolved.delete(id);
             const source = rangeLogs.find((log) => computeClaimId('0x' + strip0x(log.txid), log.index) === id);
             if (source) {
               state.windDownDeferred ??= {};
@@ -551,6 +585,7 @@ async function poll() {
             console.error('deferring claim ' + id + ': lockNonce ' + claim.lockNonce +
               ' >= wind-down cutoff_nonce ' + windDown.cutoffNonce + ' before wind-down is final');
           } else {
+            resolved.add(id);
             console.error('discarding claim ' + id + ': lockNonce ' + claim.lockNonce +
               ' >= wind-down cutoff_nonce ' + windDown.cutoffNonce);
           }
@@ -559,6 +594,9 @@ async function poll() {
       }
     }
     Object.assign(state.claims, staged);
+    if (state.windDownDeferred) {
+      for (const id of resolved) delete state.windDownDeferred[id];
+    }
     state.next = to + 1;
     save();
   }
