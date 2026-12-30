@@ -312,8 +312,27 @@ fn load_key(
     ))
 }
 
+fn required_genesis(pin: Result<String, std::env::VarError>) -> Result<String, Failure> {
+    let pin = pin.map_err(|_| (2, "BBC_GENESIS_ID is required; refusing".to_string()))?;
+    let pin = pin.trim();
+    if pin.is_empty() {
+        return Err((2, "BBC_GENESIS_ID is required; refusing".into()));
+    }
+    Ok(pin.to_string())
+}
+
+fn check_genesis(pin: &str, genesis: &str) -> Result<Hash32, Failure> {
+    let expected = hex32(pin).ok_or((2, "BBC_GENESIS_ID is not a valid genesis id".to_string()))?;
+    let actual = hex32(genesis).ok_or((4, "chainInfo: bad genesis_id".to_string()))?;
+    if expected != actual {
+        return Err((2, "node genesis does not match BBC_GENESIS_ID".into()));
+    }
+    Ok(actual)
+}
+
 fn run(argv: &[String]) -> Result<Value, Failure> {
     let a = parse(argv)?;
+    let pin = required_genesis(std::env::var("BBC_GENESIS_ID"))?;
     let rpc_err = |e: String| (4, e);
     let vault = Address::decode(&a.vault, Network::Regtest)
         .map_err(|_| (2, "vault is not a regtest address".to_string()))?;
@@ -327,12 +346,7 @@ fn run(argv: &[String]) -> Result<Value, Failure> {
         .get("genesis_id")
         .and_then(Value::as_str)
         .ok_or((4, "chainInfo: no genesis_id".to_string()))?;
-    if let Ok(pin) = std::env::var("BBC_GENESIS_ID")
-        && !pin.trim().eq_ignore_ascii_case(genesis)
-    {
-        return Err((2, "node genesis does not match BBC_GENESIS_ID".into()));
-    }
-    let genesis = hex32(genesis).ok_or((4, "chainInfo: bad genesis_id".to_string()))?;
+    let genesis = check_genesis(&pin, genesis)?;
     let best = info
         .get("best_height")
         .and_then(Value::as_u64)
@@ -468,5 +482,55 @@ mod tests {
         let (r, calls) = run_with(false, Ok(sim));
         assert_eq!(r.unwrap()["txid"], "abcd");
         assert_eq!(calls, vec!["bbc_simulate", "bbc_sendRawTransaction"]);
+    }
+
+    #[test]
+    fn genesis_pin_is_required_and_must_match() {
+        if let Ok(mode) = std::env::var("E2E_LOCK_GENESIS_TEST_CHILD") {
+            for dry in [false, true] {
+                let mut a = args(if dry { &["--dry-run"] } else { &[] });
+                a[4] = "rbbc1qqg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zjep2tt".into();
+                let (code, message) = run(&a).unwrap_err();
+                if mode == "missing" || mode == "empty" {
+                    assert_eq!(code, 2);
+                    assert!(message.contains("BBC_GENESIS_ID is required"), "{message}");
+                } else {
+                    // With a pin, the tool proceeds to RPC (unreachable local port).
+                    assert_eq!(code, 4, "{message}");
+                }
+            }
+            return;
+        }
+        let genesis = "f1bf1c872a1dab376f182713cbd709759e9328e381027442f30eb0de056a5104";
+        for (mode, value) in [
+            ("missing", None),
+            ("empty", Some(" ")),
+            ("present", Some(genesis)),
+        ] {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "tests::genesis_pin_is_required_and_must_match",
+                "--nocapture",
+            ])
+            .env("E2E_LOCK_GENESIS_TEST_CHILD", mode)
+            .env_remove("BBC_GENESIS_ID");
+            if let Some(value) = value {
+                cmd.env("BBC_GENESIS_ID", value);
+            }
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success(),
+                "{mode}: {}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+        }
+        assert!(required_genesis(Err(std::env::VarError::NotUnicode("x".into()))).is_err());
+        assert!(check_genesis(genesis, genesis).is_ok());
+        assert!(check_genesis(&format!("0x{}", genesis.to_uppercase()), genesis).is_ok());
+        assert_eq!(check_genesis(&"11".repeat(32), genesis).unwrap_err().0, 2);
+        assert_eq!(check_genesis("bad", genesis).unwrap_err().0, 2);
     }
 }
