@@ -79,7 +79,7 @@ Rather than exposing operator hosts directly to the public internet, each operat
   4. **Verify & unpause:** Confirm `totalSupply() <= vaultBBCBalance`, then execute `unpause()` via timelocked Safe.
 
 ### Scenario C: Two Operator Hosts Compromised (2 of 3 keys stolen)
-- **Damage ceiling:** Bounded by `MAX_CLAIM = 100 BBC`, `DAILY_MINT_LIMIT = 1,000 BBC/day` (up to 2x across UTC midnight), `MAX_RELEASE = 100 BBC`, `DAILY_RELEASE_LIMIT = 1,000 BBC/day`.
+- **Damage ceiling:** There are no per-transaction or daily amount caps. Two compromised operator keys could drain the entire BBC vault and mint unbacked wBBC on Base. This full-loss risk is accepted for the temporary bridge.
 - **Response:** Guardian calls `WrappedBBC.pause()` immediately (cannot be unpaused by operators!). Freeze bridge permanently and coordinate recovery from remaining honest balances.
 
 ---

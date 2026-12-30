@@ -16,6 +16,37 @@ The bridge is temporary. Wind-down stops new inflows while users can still burn 
 - `release` is unchanged by wind-down.
 - Pause wins over everything: while `paused()` is 1, both locks and releases are refused, including during wind-down. Unpause does not clear wind-down.
 
+## Expiry and cancellation of a pending wind-down vote
+
+This applies to the vault built after the initial r6 review. The regtest e2e vault
+`089f818c…32cf` is the earlier immutable vault: its single vote does not expire and it
+has neither `cancel_wind_down_vote()` nor `wind_down_vote()`.
+
+- A single vote expires **2,880 blocks** after the block that recorded it (about 24 hours at
+  30 seconds per block). If the first vote is at height H, a second operator can complete it
+  through H + 2,879. At H + 2,880 and later, the old vote no longer counts.
+- A vote cast after expiry starts a new pending vote with a new expiry. Duplicate votes by
+  the same operator before expiry still fail with AlreadyExists.
+- `cancel_wind_down_vote()` lets the operator who cast the pending vote revoke it.
+  Another operator cannot revoke someone else's vote. Cancellation works while paused.
+  The signer command is `cancel_wind_down_vote --yes`.
+- Cancellation emits `VaultWindDownVoteCancelled` with one byte: the operator index.
+- Neither expiry nor cancellation can undo a completed wind-down.
+- `wind_down_vote()` returns 17 bytes: pending vote mask u8 | start height u64 LE |
+  expiry height u64 LE. It returns 17 zero bytes when no pending vote is active.
+  The existing `wind_down()` encoding is unchanged.
+
+## Monitoring pending votes
+
+Poll `wind_down_vote()` and watch `VaultVote` events with kind 4. Alert on every first
+vote and on any failure to read the view. Before casting a second vote, confirm that the
+wind-down is planned and that the pending vote belongs to that operation. If the vote is
+unexpected, the operator who cast it should cancel it or wait for expiry. If a key compromise
+is suspected, pause on both sides.
+
+For the earlier e2e vault, reconstruct pending votes from `VaultVote` kind 4 events and
+check `wind_down()`; alert on any pending vote there as well.
+
 ## View
 
 `wind_down()` is a read-only view. Call it with `bbc_call`, no input, no value. It returns exactly 17 bytes:

@@ -139,6 +139,9 @@ test('CW-4: checks the vault bech32m prefix against the BBC chain', async () => 
       expectError(r, /genesis/);
       const rg = 'f1bf1c872a1dab376f182713cbd709759e9328e381027442f30eb0de056a5104';
       fixture.info = { chain_id: id, genesis_id: rg, best_height: 5 };
+      // The regtest pin is the deployed e2e vault, not the default vault build.
+      expectError(await run({ BBC_CHAIN_ID: String(id), BBC_GENESIS_ID: rg, VAULT: encodeBbcAddress(hrp, HEX) }), /code_hash mismatch/);
+      fixture.account.code_hash = '089f818c29fcd2adf17e6952547cedae5fead7df1f121bc912d5060871db32cf';
       const ok = await run({ BBC_CHAIN_ID: String(id), BBC_GENESIS_ID: rg, VAULT: encodeBbcAddress(hrp, HEX) });
       assert.equal(ok.code, 0, ok.stderr);
     } else {

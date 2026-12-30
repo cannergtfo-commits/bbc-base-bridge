@@ -14,17 +14,18 @@
       "bbc_chain_id": 3149922305,
       "bbc_genesis_id": "738bb68601a098ef8b43da612ea0ffd414ddccbb2d5372c822780c050f2991bd",
       "evm_chain_id": 84532,
-      "vault_sha256": "76acad29a45519e39c4791f2d9d6a0891ebed864ea3150b807c766b06588560b",
-      "vault_code_hash": "e98e78198de31b12b15faeb1d4d3b59623ba9c5084b71f0ef7566a2f1f389934"
+      "vault_sha256": "7d9dd6d0180887f6540638e27679d59d972e9ef5602f88e1ac8cb4706d60d2bd",
+      "vault_code_hash": "a9381335594d475e06ff724352879fc20337632336a40ab6b8e53ce5cb028260",
+      "note": "Default vault with expiring wind-down votes; pending security review."
     },
     {
       "name": "bbc-regtest-base-sepolia",
       "bbc_chain_id": 3149922307,
       "bbc_genesis_id": "f1bf1c872a1dab376f182713cbd709759e9328e381027442f30eb0de056a5104",
       "evm_chain_id": 84532,
-      "vault_sha256": "76acad29a45519e39c4791f2d9d6a0891ebed864ea3150b807c766b06588560b",
-      "vault_code_hash": "e98e78198de31b12b15faeb1d4d3b59623ba9c5084b71f0ef7566a2f1f389934",
-      "note": "Placeholder: the default vault hash. Replace with the regtest vault actually deployed for the next rehearsal."
+      "vault_sha256": "8fe071f18a7cfa3a2ef42c6a55700cbb3d0fb05837ccac66f75e0dce8bdb91ba",
+      "vault_code_hash": "089f818c29fcd2adf17e6952547cedae5fead7df1f121bc912d5060871db32cf",
+      "note": "Deployed r6 regtest vault rbbc1qpusj0dqc3kxhj29jl994myft5j6thfh8wxlv6phs256uyfpy8zfvjr3307 at height 1783."
     },
     {
       "name": "bbc-testnet-base-sepolia",

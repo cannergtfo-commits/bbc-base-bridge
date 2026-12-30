@@ -27,9 +27,7 @@ mainnet deploys, no hosting, no funds. Private repo.
 - Pause / unpause by 2-of-3 operator vote. Votes are keyed by kind and an epoch that increases on
   every pause or unpause, so votes from an earlier cycle never carry over. While paused, `lock` and
   `release` are refused (pending release votes are kept and can finish after unpause).
-- Per-tx release cap 100 BBC (`MAX_RELEASE`, equals token `MAX_BURN` and `MAX_CLAIM`).
-- Daily release cap 1,000 BBC (`DAILY_RELEASE_LIMIT`, equals token `DAILY_MINT_LIMIT`). A day is
-  `block_height / 2,880` (24 h of 30 s blocks), so it does not depend on miner timestamps.
+- No per-transaction or daily amount caps on locks or releases. Amounts must be non-zero.
 - Kept: one release per burn id, release votes keyed by the hash of the whole 80-byte proposal,
   value rejected on release.
 - Added: a repeated vote by the same operator is rejected; placeholder or duplicate compiled-in
@@ -52,7 +50,7 @@ mainnet deploys, no hosting, no funds. Private repo.
 
 ### EVM (`evm/`)
 - Foundry project (solc 0.8.30, OpenZeppelin 5.7.0 vendored in `evm/lib`).
-- Added a per-claim cap `MAX_CLAIM` = 100 BBC and a non-zero recipient check on `claim`.
+- Required a non-zero recipient on `claim`; later removed the per-claim amount cap.
 - Target documented as Base Sepolia (84532), later Base mainnet (8453).
 - Tests: 12 passing (sorted signatures, unsorted, duplicate signer, non-operator, too few,
   replay, recipient/amount binding, wrong chain id, daily limit, guardian pause, burn caps,
@@ -102,14 +100,11 @@ Commits:
 Vault wasm re-pinned for round 4 preparation: sha256 `a74e4c8e0a49b997dbb95bda0ed91846ac811556f18c8d9242e25a8bacedf5c6`, code hash `407dbe7031151b6b4308a35424c192102d495f96f0f7322d138136bf2b2f8fb3`, 13,509 bytes (`scripts/expected/vault.txt`).
 Placeholder operators still compiled in, so these hashes change once real operators are set.
 
-### Daily caps are asymmetric
-The BBC vault limits **releases** (BBC paid out for burns on Base): 100 BBC per release and
-1,000 BBC per day (`block_height / 2,880`). The Base token limits **claims** (wBBC minted for
-locks on BBC): 100 wBBC per claim and 1,000 wBBC per UTC day. Locks on BBC and burns on Base
-have no daily cap of their own, so burns beyond 1,000 BBC in a day queue on the BBC side until
-the next vault day, and locks beyond 1,000 BBC in a day queue until the next UTC day on Base.
-The vault day (block height) and the token day (UTC timestamp) do not reset at the same moment.
-Fixed windows also allow up to 2x the daily cap across a day boundary (L-2).
+### No amount caps
+The round 6 BBC vault and the matching Base token have no per-transaction or daily amount
+caps on locks, claims, burns or releases. Amounts must be non-zero. The Vault day index remains
+available through `day_index()` for compatibility. Pause still stops locks and releases.
+The temporary bridge accepts the risk that two compromised operator keys can drain the vault.
 
 ### Signer exit codes (for `RELEASE_CMD`)
 0 confirmed (or confirmed already released) · 2 bad input/config · 3 simulation refused ·
@@ -206,3 +201,6 @@ or invalid signature exits 2. ERC-1271 contract burners are still checked manual
 - Releases require both `RELEASE_CMD` and `ENABLE_RELEASE_CMD=1` (INT2-1).
 - Plaintext `OPERATOR_KEY` is refused on every chain (BR1-4).
 - Solvency and manual-review helpers read the vault code hash from `scripts/expected/vault-pins.json` (INT2-2).
+
+### Wind-down vote expiry follow-up
+Default vault: sha256 7d9dd6d0180887f6540638e27679d59d972e9ef5602f88e1ac8cb4706d60d2bd, code hash a9381335594d475e06ff724352879fc20337632336a40ab6b8e53ce5cb028260, 16103 bytes. Not yet security-reviewed. The joint regtest e2e remains on code hash 089f818c29fcd2adf17e6952547cedae5fead7df1f121bc912d5060871db32cf.

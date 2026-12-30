@@ -317,6 +317,10 @@ fn parse_call(arg: &str) -> Result<Call, &'static str> {
             entry: "enter_wind_down",
             args: vec![],
         }),
+        "cancel_wind_down_vote" => Ok(Call {
+            entry: "cancel_wind_down_vote",
+            args: vec![],
+        }),
         payload => {
             let bytes = hex::decode(payload.strip_prefix("0x").unwrap_or(payload))
                 .map_err(|_| "payload is not hex")?;
@@ -813,7 +817,7 @@ fn check_tx(
 /// like pause/unpause, needs `--yes`. The plain `<payload>` form stays available to the
 /// relayer. Returns (call, manual).
 fn parse_args(argv: &[String]) -> Result<(Call, bool), (i32, String)> {
-    let usage = "usage: bbc-bridge-signer <release-payload-hex> | --manual <release-payload-hex> --yes | pause --yes | unpause --yes | enter_wind_down --yes";
+    let usage = "usage: bbc-bridge-signer <release-payload-hex> | --manual <release-payload-hex> --yes | pause --yes | unpause --yes | enter_wind_down --yes | cancel_wind_down_vote --yes";
     let bad = || (2, usage.to_string());
     let mut yes = false;
     let mut manual = false;
@@ -1154,6 +1158,12 @@ mod tests {
         assert_eq!(c.args, p);
         assert_eq!(parse_call("pause").unwrap().entry, "pause");
         assert_eq!(parse_call("unpause").unwrap().entry, "unpause");
+        assert!(parse_args(&["cancel_wind_down_vote".to_string()]).is_err());
+        let (cancel, manual) =
+            parse_args(&["cancel_wind_down_vote".to_string(), "--yes".to_string()]).unwrap();
+        assert_eq!(cancel.entry, "cancel_wind_down_vote");
+        assert!(cancel.args.is_empty());
+        assert!(!manual);
     }
 
     #[test]
