@@ -17,8 +17,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 BBC_RPC="${BBC_RPC:-http://127.0.0.1:18995/rpc}"
 PARAMS="${PARAMS:-/workspace/bbc-base-bridge-cw/e2e/regtest-params.json}"
 RPC="${BASE_SEPOLIA_RPC:-https://sepolia.base.org}"
-DEPLOYER_KEYSTORE="${DEPLOYER_KEYSTORE:-/home/<USER>/.bbc-bridge-sepolia/deployer.json}"
-DEPLOYER_PASSWORD_FILE="${DEPLOYER_PASSWORD_FILE:-/home/<USER>/.bbc-bridge-sepolia/deployer.pass}"
+: "${DEPLOYER_KEYSTORE:?set DEPLOYER_KEYSTORE to the deployer keystore path}"
+: "${DEPLOYER_PASSWORD_FILE:?set DEPLOYER_PASSWORD_FILE to the deployer password-file path}"
 BROADCAST=0
 [ "${1:-}" = "--broadcast" ] && BROADCAST=1
 

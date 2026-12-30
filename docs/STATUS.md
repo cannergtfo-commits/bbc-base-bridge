@@ -1,7 +1,7 @@
 # Status (2026-12-28, PT)
 
 **Beta · AI security-reviewed, not yet independently audited.** Not deployed anywhere. No testnet or
-mainnet deploys, no hosting, no funds. Private repo.
+mainnet deploys, no hosting, no funds.
 
 ## Done in the first hardening round
 
@@ -99,7 +99,7 @@ Commits:
 | CW-6 decrypted seed zeroization | Confirmed and hardened (round 2) | `decrypt_seed` returns `SecretSeed`, which implements `ZeroizeOnDrop`. The signer also wipes it explicitly after deriving the key pair (`signer/src/main.rs:293`). |
 | UI: txids and state in `/status` | Added | Each release has `state` (`pending`, `sent`, `confirmed`, `failed_retryable`, `final_already_released`, plus `manual_review`), `releaseTxids`, `receiptStatus`; `/status` adds `releaseStateCounts` and `recentLocks` (lock txid + event index). Legacy `submitted` is true only when done. |
 
-Vault wasm re-pinned for the reviewed round 6 vault: sha256 `76acad29a45519e39c4791f2d9d6a0891ebed864ea3150b807c766b06588560b`, code hash `e98e78198de31b12b15faeb1d4d3b59623ba9c5084b71f0ef7566a2f1f389934`, 14,669 bytes (`scripts/expected/vault.txt`).
+Vault wasm re-pinned for the current round 7 vault: sha256 `7d9dd6d0180887f6540638e27679d59d972e9ef5602f88e1ac8cb4706d60d2bd`, code hash `a9381335594d475e06ff724352879fc20337632336a40ab6b8e53ce5cb028260`, 16,103 bytes (`scripts/expected/vault.txt`).
 Placeholder operators still compiled in, so these hashes change once real operators are set.
 
 ### No default amount caps

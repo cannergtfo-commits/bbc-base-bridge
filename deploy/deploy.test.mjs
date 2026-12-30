@@ -95,8 +95,18 @@ test('rejects an old vault configuration that still declares caps',async()=>{
  await assert.rejects(prep(e),/VAULT_SOURCE differs/);
 });
 
-test('rejects the previous vault source that has no wind-down',async()=>{
+test('rejects the previous vault source that has no wind-down',async(t)=>{
  const e=fixture();
+ if (!fs.existsSync(path.join(ROOT,'.git'))) {
+  t.skip('git history is unavailable');
+  return;
+ }
+ try {
+  execFileSync('git',['cat-file','-e','c432960^{commit}'],{cwd:ROOT,stdio:'ignore'});
+ } catch {
+  t.skip('previous vault source commit is unavailable');
+  return;
+ }
  const previous=execFileSync('git',['show','c432960:vault/src/lib.rs'],{cwd:ROOT,encoding:'utf8'});
  const current=fs.readFileSync(e.VAULT_SOURCE,'utf8');
  const marker='const OPERATORS: [Addr; 3] = ';
