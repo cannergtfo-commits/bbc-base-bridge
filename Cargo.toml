@@ -2,7 +2,7 @@
 # (byte-identical sources) from blazar-bot-chain @ 7e67347; see vendor/SOURCE.md.
 [workspace]
 resolver = "3"
-members = ["vault", "signer", "vendor/bbc-contract-sdk", "vendor/bbc-contract-env", "vendor/bbc-chain/bbc-sdk", "vendor/bbc-chain/bbc-types", "vendor/bbc-chain/bbc-crypto"]
+members = ["vault", "tools/e2e-lock", "signer", "vendor/bbc-contract-sdk", "vendor/bbc-contract-env", "vendor/bbc-chain/bbc-sdk", "vendor/bbc-chain/bbc-types", "vendor/bbc-chain/bbc-crypto"]
 
 [workspace.package]
 version = "0.1.0"
