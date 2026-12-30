@@ -363,3 +363,111 @@ fn cw5_released_view_reads_release_record() {
     );
     h.value = 0;
 }
+
+fn remaining(h: &mut MockHost) -> u128 {
+    let out = view(h, daily_remaining, &[], 0).unwrap();
+    u128::from_le_bytes(out.try_into().unwrap())
+}
+
+#[test]
+fn day0_releases_accumulate_toward_daily_cap() {
+    let mut h = host();
+    h.height = 0;
+    assert_eq!(remaining(&mut h), DAILY_RELEASE_LIMIT);
+    do_lock(&mut h, USER, 3 * ONE_BBC).unwrap();
+    assert_eq!(remaining(&mut h), DAILY_RELEASE_LIMIT);
+    released(&mut h, 1, 10 * ONE_BBC).unwrap();
+    assert_eq!(remaining(&mut h), DAILY_RELEASE_LIMIT - 10 * ONE_BBC);
+    h.height = 127;
+    released(&mut h, 2, 20 * ONE_BBC).unwrap();
+    assert_eq!(remaining(&mut h), DAILY_RELEASE_LIMIT - 30 * ONE_BBC);
+    h.height = DAY_BLOCKS - 1;
+    released(&mut h, 3, 30 * ONE_BBC).unwrap();
+    assert_eq!(remaining(&mut h), DAILY_RELEASE_LIMIT - 60 * ONE_BBC);
+}
+
+#[test]
+fn daily_cap_is_enforced_at_exactly_1000_bbc_on_every_day() {
+    for start in [0, 1, DAY_BLOCKS] {
+        let mut h = host();
+        h.height = start;
+        let mut burn = 0u8;
+        for _ in 0..9 {
+            burn += 1;
+            released(&mut h, burn, MAX_RELEASE).unwrap();
+        }
+        assert_eq!(remaining(&mut h), 100 * ONE_BBC);
+        let over = proposal(50, RECIP, MAX_RELEASE);
+        released(&mut h, 20, 100 * ONE_BBC - 1).unwrap();
+        assert_eq!(remaining(&mut h), 1);
+        let two = proposal(51, RECIP, 2);
+        release_as(&mut h, OP1, &two).unwrap();
+        assert_eq!(release_as(&mut h, OP2, &two), Err(Error::InvalidState));
+        assert_eq!(remaining(&mut h), 1);
+        released(&mut h, 21, 1).unwrap();
+        assert_eq!(remaining(&mut h), 0);
+        assert_eq!(
+            h.transfers.iter().map(|(_, a)| *a).sum::<u128>(),
+            DAILY_RELEASE_LIMIT
+        );
+        let one = proposal(52, RECIP, 1);
+        release_as(&mut h, OP1, &one).unwrap();
+        assert_eq!(release_as(&mut h, OP2, &one), Err(Error::InvalidState));
+        release_as(&mut h, OP1, &over).unwrap();
+        assert_eq!(release_as(&mut h, OP2, &over), Err(Error::InvalidState));
+        assert_eq!(
+            h.transfers.iter().map(|(_, a)| *a).sum::<u128>(),
+            DAILY_RELEASE_LIMIT
+        );
+    }
+
+    // Ten full 100 BBC releases reach the cap exactly; an eleventh is refused.
+    let mut h = host();
+    h.height = 5;
+    for burn in 0..10u8 {
+        released(&mut h, burn, MAX_RELEASE).unwrap();
+    }
+    assert_eq!(remaining(&mut h), 0);
+    let p = proposal(50, RECIP, 1);
+    release_as(&mut h, OP1, &p).unwrap();
+    assert_eq!(release_as(&mut h, OP2, &p), Err(Error::InvalidState));
+}
+
+#[test]
+fn day0_rollover_resets_daily_cap() {
+    let mut h = host();
+    h.height = 0;
+    for burn in 0..10u8 {
+        released(&mut h, burn, MAX_RELEASE).unwrap();
+    }
+    h.height = DAY_BLOCKS - 1;
+    assert_eq!(remaining(&mut h), 0);
+    let p = proposal(50, RECIP, 40 * ONE_BBC);
+    release_as(&mut h, OP1, &p).unwrap();
+    assert_eq!(release_as(&mut h, OP2, &p), Err(Error::InvalidState));
+
+    h.height = DAY_BLOCKS;
+    assert_eq!(remaining(&mut h), DAILY_RELEASE_LIMIT);
+    release_as(&mut h, OP2, &p).unwrap();
+    assert_eq!(remaining(&mut h), DAILY_RELEASE_LIMIT - 40 * ONE_BBC);
+    released(&mut h, 51, 10 * ONE_BBC).unwrap();
+    assert_eq!(remaining(&mut h), DAILY_RELEASE_LIMIT - 50 * ONE_BBC);
+
+    h.height = 2 * DAY_BLOCKS;
+    assert_eq!(remaining(&mut h), DAILY_RELEASE_LIMIT);
+    released(&mut h, 52, MAX_RELEASE).unwrap();
+    assert_eq!(remaining(&mut h), DAILY_RELEASE_LIMIT - MAX_RELEASE);
+}
+
+#[test]
+fn day0_legacy_storage_without_rday_still_counts() {
+    let mut h = host();
+    h.height = 10;
+    released(&mut h, 1, 30 * ONE_BBC).unwrap();
+    // Simulate storage written by the old vault during day 0.
+    h.storage_remove(b"rday");
+    assert_eq!(remaining(&mut h), DAILY_RELEASE_LIMIT - 30 * ONE_BBC);
+    released(&mut h, 2, 20 * ONE_BBC).unwrap();
+    assert_eq!(remaining(&mut h), DAILY_RELEASE_LIMIT - 50 * ONE_BBC);
+    assert_eq!(h.storage_read(b"rday", &mut [0u8; 8]).unwrap(), Some(8));
+}

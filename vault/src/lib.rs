@@ -149,16 +149,14 @@ fn charge_daily(h: &mut impl Host, amount: u128) -> Result<()> {
         .block_height()
         .checked_div(DAY_BLOCKS)
         .ok_or(Error::InvalidState)?;
-    let same_day = h.storage_read(b"rday", &mut [0u8; 8])?.is_some() && get_u64(h, b"rday")? == day;
-    let used = match get_array::<16>(h, b"rsum")? {
-        Some(b) if same_day => u128::from_le_bytes(b),
-        _ => 0,
-    };
+    let used = released_on_day(h, day)?;
     let next = used.checked_add(amount).ok_or(Error::Overflow)?;
     if next > DAILY_RELEASE_LIMIT {
         return Err(Error::InvalidState);
     }
-    set_u64(h, b"rday", day);
+    // Always write the 8 bytes: set_u64 deletes the key when the value is 0, which
+    // made day 0 look like a new day on every release.
+    h.storage_write(b"rday", &day.to_le_bytes());
     h.storage_write(b"rsum", &next.to_le_bytes());
     Ok(())
 }
@@ -294,11 +292,13 @@ pub fn paused(h: &mut impl Host) -> Result<()> {
 
 /// Release amount already charged on day `day` (0 if the stored day differs).
 fn released_on_day(h: &impl Host, day: u64) -> Result<u128> {
-    let same_day = h.storage_read(b"rday", &mut [0u8; 8])?.is_some() && get_u64(h, b"rday")? == day;
-    Ok(match get_array::<16>(h, b"rsum")? {
-        Some(b) if same_day => u128::from_le_bytes(b),
-        _ => 0,
-    })
+    let sum = get_array::<16>(h, b"rsum")?;
+    match get_array::<8>(h, b"rday")? {
+        Some(b) if u64::from_le_bytes(b) == day => Ok(sum.map(u128::from_le_bytes).unwrap_or(0)),
+        // Vaults written before the fix deleted `rday` on day 0. rsum alone means day 0.
+        None if day == 0 => Ok(sum.map(u128::from_le_bytes).unwrap_or(0)),
+        _ => Ok(0),
+    }
 }
 
 fn current_day(h: &impl Host) -> Result<u64> {
