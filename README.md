@@ -1,7 +1,13 @@
-# BBC <-> Base bridge (private, testnet draft, not live)
+# BBC <-> Base bridge
 
-Status: **Beta · AI security-reviewed, not yet independently audited.** Nothing in this repo is deployed.
-The original draft is preserved unchanged at tag `upstream-draft`. See `docs/STATUS.md` and `docs/ROADMAP.md`.
+> **WARNING: Testnet/beta only. NOT independently audited. NOT deployed on mainnet.**
+> This bridge will not launch on mainnet before the Blazar Bot Chain (BBC) beta ends (block 86400).
+> **Do not send real funds.** Use test networks and test funds only.
+
+Status: **Beta · AI security-reviewed, not yet independently audited.** Test deployments exist on BBC regtest and Base Sepolia only.
+The original draft is preserved unchanged at tag [upstream-draft](https://github.com/cannergtfo-commits/bbc-base-bridge/tree/upstream-draft). See `docs/STATUS.md` and `docs/ROADMAP.md`.
+
+Feedback is welcome. See [CONTRIBUTING.md](CONTRIBUTING.md), and report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
 Flow: lock BBC in the vault -> wait for finality -> each operator's relayer signs ->
 user collects 2 signatures and calls `claim` on Base to mint wBBC.
