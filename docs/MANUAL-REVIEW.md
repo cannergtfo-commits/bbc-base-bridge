@@ -3,7 +3,7 @@
 **Beta · AI security-reviewed, not yet independently audited.**
 
 The relayer records a Base burn as `manual_review`, with `payload: null`, when its recipient
-is not 32-byte hex, is the vault itself or is zero, or when its amount is outside (0, 100 BBC].
+is not 32-byte hex, is the vault itself or is zero, or when its amount is not a positive integer within u128. Round 6 removed the 100 BBC size limit.
 It never submits these records automatically. The current WrappedBBC contract already rejects
 burns to the vault and to zero, and out-of-range amounts.
 

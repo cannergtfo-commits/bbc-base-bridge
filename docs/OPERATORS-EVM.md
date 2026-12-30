@@ -133,3 +133,11 @@ Every relayer, including one running with releases off, requires these settings 
 The relayer decodes and validates these addresses and requires OPERATOR_BBC_ADDRESS to be at position OPERATOR_INDEX in VAULT_OPERATORS. Also set the same STAGGER_BLOCKS (0-5, default 3) on all three relayers.
 
 The deployed vault has no view that returns its operator list. Adding one would change the vault wasm and require a new deployment. The relayer receives only the path of RELEASE_CMD, a wrapper that sets its own BBC keystore, and it only loads its Base signing key, so it cannot derive its BBC address itself. The Base token stores operators as an unordered mapping, which can also change when operators are rotated. For these reasons the check uses pinned public configuration. The launcher must take both address settings from the reviewed deployment record, and each OPERATOR_BBC_ADDRESS must match the keystore in that operator's wrapper. The check detects inconsistent configuration; it does not prove which key the wrapper will use.
+
+## Round 6 operator checks
+
+Each release wrapper must set `EXPECTED_OPERATOR_ADDRESS` to that operator's `OPERATOR_BBC_ADDRESS`. The signer refuses to sign, exits 2, and prints no txid unless the address derived from the decrypted BBC keystore equals it. See `scripts/templates/release-wrapper.sh.template`.
+
+Before starting relayers, run `node scripts/check-vault-operators.mjs --wasm <pinned vault.wasm> --record <deployment record>` with `VAULT_OPERATORS` set. It checks the configured list against the operators compiled into the pinned wasm and against the deployment record. The vault still has no `operators()` view.
+
+The per-transaction and daily caps are removed by the user's decision. The accepted risk is that a compromise of two operator keys, or a critical bug, can drain the vault.

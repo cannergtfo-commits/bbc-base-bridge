@@ -8,6 +8,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { encodeBbcAddress } from './bech32m.mjs';
+import { testKeystore } from './test-keystore.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -36,8 +37,7 @@ async function start(t, overrides = {}) {
     EVM_RPC: 'http://127.0.0.1:1',
     EVM_START_BLOCK: '0',
     START_HEIGHT: '0',
-    OPERATOR_KEY: '0x' + '01'.repeat(32), // throwaway test key
-    ALLOW_PLAINTEXT_OPERATOR_KEY: '1',
+    ...testKeystore(),
     OPERATOR_INDEX: '0',
     VAULT_OPERATORS: ['a1', 'b2', 'c3'].map((b) => encodeBbcAddress('rbbc', b.repeat(32))).join(','),
     OPERATOR_BBC_ADDRESS: encodeBbcAddress('rbbc', 'a1'.repeat(32)),

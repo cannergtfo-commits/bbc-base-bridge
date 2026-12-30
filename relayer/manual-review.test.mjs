@@ -154,10 +154,16 @@ test('CW-3: manual burn verification refuses unsafe or mismatched data', async (
     assert.equal(r.code, 2, r.stdout);
     assert.match(r.stderr, pattern);
   }
+  // Round 6: caps removed; 101 BBC is no longer rejected for size.
   reset(101n * 10n ** 18n);
-  const r = await runEnv({ BURNER_REDIRECT_SIGNATURE: goodSig }, good);
-  assert.equal(r.code, 2);
-  assert.match(r.stderr, /outside/);
+  const bigSig = await redirectSig(good, { amount: '101000000000000000000' });
+  const r = await runEnv({ BURNER_REDIRECT_SIGNATURE: bigSig }, good);
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).amountBaseUnits, '101000000000000000000');
+  reset(0n);
+  const z = await runEnv({ BURNER_REDIRECT_SIGNATURE: goodSig }, good);
+  assert.equal(z.code, 2);
+  assert.match(z.stderr, /not a positive integer/);
 });
 
 test('CW2-2: a redirected recipient needs a valid burner authorization signature', async () => {

@@ -312,6 +312,11 @@ fn parse_call(arg: &str) -> Result<Call, &'static str> {
             entry: "unpause",
             args: vec![],
         }),
+        // Round 6: one-way wind-down vote (stops new locks, releases keep working).
+        "wind_down" => Ok(Call {
+            entry: "wind_down",
+            args: vec![],
+        }),
         payload => {
             let bytes = hex::decode(payload.strip_prefix("0x").unwrap_or(payload))
                 .map_err(|_| "payload is not hex")?;
@@ -808,7 +813,7 @@ fn check_tx(
 /// like pause/unpause, needs `--yes`. The plain `<payload>` form stays available to the
 /// relayer. Returns (call, manual).
 fn parse_args(argv: &[String]) -> Result<(Call, bool), (i32, String)> {
-    let usage = "usage: bbc-bridge-signer <release-payload-hex> | --manual <release-payload-hex> --yes | pause --yes | unpause --yes";
+    let usage = "usage: bbc-bridge-signer <release-payload-hex> | --manual <release-payload-hex> --yes | pause --yes | unpause --yes | wind_down --yes";
     let bad = || (2, usage.to_string());
     let mut yes = false;
     let mut manual = false;
@@ -835,9 +840,8 @@ fn parse_args(argv: &[String]) -> Result<(Call, bool), (i32, String)> {
             .and_then(|b| <[u8; 16]>::try_from(b).ok())
             .map(u128::from_le_bytes)
             .unwrap_or(0);
-        if amount > 100 * 1_000_000_000_000_000_000 {
-            return Err((2, "manual release amount exceeds 100 BBC".into()));
-        }
+        // Round 6: no per-transaction cap on manual releases (user decision). amount > 0 is
+        // already checked by parse_call.
         eprintln!(
             "manual release: burn_id {} recipient {} amount_base_units {}",
             hex::encode(call.args.get(..32).unwrap_or(&[])),
@@ -849,6 +853,35 @@ fn parse_args(argv: &[String]) -> Result<(Call, bool), (i32, String)> {
         return Err((EXIT_NEEDS_YES, format!("manual {} needs --yes", call.entry)));
     }
     Ok((call, manual))
+}
+
+/// R5-6: the address derived from the decrypted keystore must equal EXPECTED_OPERATOR_ADDRESS.
+/// Required on every path (release, manual release, pause and unpause). Returns the
+/// normalised expected address, or an error. Never includes key material.
+fn check_expected_operator(
+    expected: Option<&str>,
+    derived: &Address,
+    network: Network,
+) -> Result<String, String> {
+    let raw = expected.map(str::trim).unwrap_or("");
+    if raw.is_empty() {
+        return Err(
+            "EXPECTED_OPERATOR_ADDRESS is required (the BBC address of this operator's keystore); refusing to sign"
+                .into(),
+        );
+    }
+    let want = Address::decode(&raw.to_ascii_lowercase(), network).map_err(|_| {
+        "EXPECTED_OPERATOR_ADDRESS is not a valid address for BBC_NETWORK; refusing to sign"
+            .to_string()
+    })?;
+    if want != *derived {
+        return Err(format!(
+            "keystore address {} does not match EXPECTED_OPERATOR_ADDRESS {}; refusing to sign",
+            derived.encode(network),
+            want.encode(network)
+        ));
+    }
+    Ok(want.encode(network))
 }
 
 fn main() {
@@ -895,6 +928,11 @@ fn main() {
 
     let kp = load_key();
     let me = sign::address(&kp);
+    // R5-6: bind the key that signs to the operator address the wrapper expects, before any
+    // RPC call, signature or broadcast.
+    let expected_operator = std::env::var("EXPECTED_OPERATOR_ADDRESS").ok();
+    check_expected_operator(expected_operator.as_deref(), &me, network)
+        .unwrap_or_else(|e| fail(2, &e));
     println!("operator {}", me.encode(network));
 
     let info = rpc(&url, "bbc_chainInfo", json!({})).unwrap_or_else(|e| fail(4, &e));
@@ -1468,9 +1506,12 @@ mod tests {
                 .0,
             2
         );
-        let too_much = manual_payload(100 * 1_000_000_000_000_000_000 + 1);
+        // Round 6: the 100 BBC manual-release cap is removed; a large amount is accepted.
+        let large = manual_payload(100 * 1_000_000_000_000_000_000 + 1);
+        assert!(parse_args(&args(&["--manual", &large, "--yes"])).is_ok());
+        let zero = manual_payload(0);
         assert_eq!(
-            parse_args(&args(&["--manual", &too_much, "--yes"]))
+            parse_args(&args(&["--manual", &zero, "--yes"]))
                 .err()
                 .unwrap()
                 .0,
@@ -1823,5 +1864,42 @@ mod tests {
         let (result, out) = run(true);
         assert!(matches!(result, Err(SendError::Broadcast(_))));
         assert_eq!(out, format!("txid {txid}\nvalid_until 50500\n"));
+    }
+
+    #[test]
+    fn r5_6_expected_operator_address_must_match_derived_key() {
+        let kp = MlDsa65Keypair::from_secret_seed(&bbc_crypto::secret::SecretSeed::from_bytes(
+            [9u8; 32],
+        ));
+        let me = sign::address(&kp);
+        let other = sign::address(&MlDsa65Keypair::from_secret_seed(
+            &bbc_crypto::secret::SecretSeed::from_bytes([10u8; 32]),
+        ));
+        let mine = me.encode(Network::Regtest);
+        assert_eq!(
+            check_expected_operator(Some(&mine), &me, Network::Regtest).unwrap(),
+            mine
+        );
+        // Uppercase input is normalised.
+        assert!(
+            check_expected_operator(Some(&mine.to_ascii_uppercase()), &me, Network::Regtest)
+                .is_ok()
+        );
+        for unset in [None, Some(""), Some("   ")] {
+            let e = check_expected_operator(unset, &me, Network::Regtest).unwrap_err();
+            assert!(e.contains("EXPECTED_OPERATOR_ADDRESS is required"), "{e}");
+        }
+        let e =
+            check_expected_operator(Some(&other.encode(Network::Regtest)), &me, Network::Regtest)
+                .unwrap_err();
+        assert!(
+            e.contains("does not match EXPECTED_OPERATOR_ADDRESS"),
+            "{e}"
+        );
+        // A mainnet-prefixed address is not valid on regtest.
+        let e = check_expected_operator(Some(&me.encode(Network::Mainnet)), &me, Network::Regtest)
+            .unwrap_err();
+        assert!(e.contains("not a valid address"), "{e}");
+        assert!(check_expected_operator(Some("not-an-address"), &me, Network::Regtest).is_err());
     }
 }

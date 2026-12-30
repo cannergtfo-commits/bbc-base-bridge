@@ -167,8 +167,8 @@ merged with `cw/bbc-side-r1` @ `3c1b63e`. Local only; nothing pushed or deployed
   120-confirmation floor. Base-side staged claim signing (BR1-5) merged cleanly and is kept.
 - Releases: the BBC-side release state machine (`pending`, `sent`, `confirmed`,
   `failed_retryable`, `final_already_released`, `manual_review`) replaces the Base-side
-  fire-and-forget `submit()`. The Base-side `ENABLE_RELEASE_CMD` gate is not carried over: it
-  existed only until the H-1 fix, and releases now run only when `RELEASE_CMD` is set. Leave
+  fire-and-forget `submit()`. Round 6 restored the `ENABLE_RELEASE_CMD` gate (INT2-1): releases run only when
+  `RELEASE_CMD` is set and `ENABLE_RELEASE_CMD=1`. Leave
   `RELEASE_CMD` unset until the e2e reaches the release step.
 - Tests: both suites are kept.
 
@@ -195,3 +195,14 @@ the previous code.
 recipient differs from the burned `bbcTo`. It rebuilds the EIP-191 message from
 `docs/MANUAL-REVIEW.md` section 2 and verifies it against the `Burned` event's `from`. A missing
 or invalid signature exits 2. ERC-1271 contract burners are still checked manually.
+
+## Round 6 changes
+
+- The vault no longer enforces per-transaction or daily lock/release caps, by the user's decision. Pause is kept. `daily_remaining()` stays exported and always returns u128::MAX.
+- The vault has a one-way wind-down mode: `wind_down()` is a 2-of-3 operator vote that refuses new locks while releases keep working. The signer accepts `wind_down --yes`.
+- The relayer no longer holds burns above 100 BBC for manual review. It holds an amount only if it is not a positive integer within u128.
+- The signer requires `EXPECTED_OPERATOR_ADDRESS` and refuses to sign unless the decrypted keystore matches it (R5-6). Template: `scripts/templates/release-wrapper.sh.template`.
+- `scripts/check-vault-operators.mjs` checks `VAULT_OPERATORS` against the pinned vault wasm and the deployment record (R5-7).
+- Releases require both `RELEASE_CMD` and `ENABLE_RELEASE_CMD=1` (INT2-1).
+- Plaintext `OPERATOR_KEY` is refused on every chain (BR1-4).
+- Solvency and manual-review helpers read the vault code hash from `scripts/expected/vault-pins.json` (INT2-2).

@@ -68,18 +68,14 @@ fn lock_emits_nonce_sender_evm_amount() {
 }
 
 #[test]
-fn lock_rejects_zero_over_cap_zero_evm_and_bad_len() {
+fn lock_rejects_zero_zero_evm_and_bad_len_but_has_no_cap() {
     let mut h = host();
     assert_eq!(do_lock(&mut h, USER, 0), Err(Error::InvalidArgument));
-    assert_eq!(
-        do_lock(&mut h, USER, MAX_LOCK + 1),
-        Err(Error::InvalidArgument)
-    );
     h.value = ONE_BBC;
     assert_eq!(h.run(USER, &[0u8; 20], lock), Err(Error::InvalidArgument));
     assert_eq!(h.run(USER, &EVM[..19], lock), Err(Error::InvalidArgument));
     h.value = 0;
-    do_lock(&mut h, USER, MAX_LOCK).unwrap();
+    do_lock(&mut h, USER, 5_000 * ONE_BBC).unwrap();
     assert!(h.events.len() == 1);
 }
 
@@ -151,10 +147,6 @@ fn release_rejects_bad_fields_value_and_length() {
         Err(Error::InvalidArgument)
     );
     assert_eq!(
-        release_as(&mut h, OP1, &proposal(1, RECIP, MAX_RELEASE + 1)),
-        Err(Error::InvalidArgument)
-    );
-    assert_eq!(
         release_as(&mut h, OP1, &proposal(1, RECIP, ONE_BBC)[..79]),
         Err(Error::InvalidArgument)
     );
@@ -164,31 +156,6 @@ fn release_rejects_bad_fields_value_and_length() {
         Err(Error::InvalidArgument)
     );
     h.value = 0;
-}
-
-#[test]
-fn per_tx_release_cap_is_100_bbc() {
-    let mut h = host();
-    released(&mut h, 1, MAX_RELEASE).unwrap();
-    assert_eq!(h.transfers, vec![(RECIP, MAX_RELEASE)]);
-}
-
-#[test]
-fn daily_release_cap_is_1000_bbc_and_resets_next_day() {
-    let mut h = host();
-    for burn in 0..10u8 {
-        released(&mut h, burn, MAX_RELEASE).unwrap();
-    }
-    assert_eq!(h.transfers.len(), 10);
-    // 1,001st BBC is refused; the failed vote is rolled back.
-    let p = proposal(50, RECIP, ONE_BBC);
-    release_as(&mut h, OP1, &p).unwrap();
-    assert_eq!(release_as(&mut h, OP2, &p), Err(Error::InvalidState));
-    assert_eq!(h.transfers.len(), 10);
-    // Next day (2,880 blocks) the cap resets and the pending proposal can complete.
-    h.height += DAY_BLOCKS;
-    release_as(&mut h, OP2, &p).unwrap();
-    assert_eq!(h.transfers.len(), 11);
 }
 
 #[test]
@@ -282,42 +249,6 @@ fn release_vote_event_carries_burn_id() {
 }
 
 #[test]
-fn views_report_paused_daily_remaining_and_day_index() {
-    let mut h = host();
-    assert_eq!(view(&mut h, paused, &[], 0).unwrap(), vec![0]);
-    assert_eq!(
-        view(&mut h, daily_remaining, &[], 0).unwrap(),
-        DAILY_RELEASE_LIMIT.to_le_bytes()
-    );
-    assert_eq!(
-        view(&mut h, day_index, &[], 0).unwrap(),
-        (10_000u64 / DAY_BLOCKS).to_le_bytes()
-    );
-    // Three releases of 100 BBC today: 700 BBC left.
-    for burn in 0..3u8 {
-        released(&mut h, burn, MAX_RELEASE).unwrap();
-    }
-    assert_eq!(
-        view(&mut h, daily_remaining, &[], 0).unwrap(),
-        (DAILY_RELEASE_LIMIT - 3 * MAX_RELEASE).to_le_bytes()
-    );
-    // Next day the allowance is full again.
-    h.height += DAY_BLOCKS;
-    assert_eq!(
-        view(&mut h, daily_remaining, &[], 0).unwrap(),
-        DAILY_RELEASE_LIMIT.to_le_bytes()
-    );
-    assert_eq!(
-        view(&mut h, day_index, &[], 0).unwrap(),
-        (10_000u64 / DAY_BLOCKS + 1).to_le_bytes()
-    );
-    // Pause shows up.
-    h.run(OP1, &[], pause).unwrap();
-    h.run(OP2, &[], pause).unwrap();
-    assert_eq!(view(&mut h, paused, &[], 0).unwrap(), vec![1]);
-}
-
-#[test]
 fn views_reject_input_and_value_and_change_nothing() {
     let mut h = host();
     let before = h.storage.clone();
@@ -364,110 +295,130 @@ fn cw5_released_view_reads_release_record() {
     h.value = 0;
 }
 
-fn remaining(h: &mut MockHost) -> u128 {
-    let out = view(h, daily_remaining, &[], 0).unwrap();
-    u128::from_le_bytes(out.try_into().unwrap())
+#[test]
+fn r6_locks_and_releases_have_no_per_tx_or_daily_cap() {
+    let mut h = host();
+    // Far above the old 100 BBC per-transaction cap.
+    do_lock(&mut h, USER, 5_000 * ONE_BBC).unwrap();
+    let big = 1_000 * ONE_BBC;
+    released(&mut h, 1, big).unwrap();
+    assert_eq!(h.transfers, vec![(RECIP, big)]);
+    // Far above the old 1,000 BBC daily cap, within one day and across the old day boundary.
+    for burn in 2..8u8 {
+        released(&mut h, burn, big).unwrap();
+    }
+    h.height += DAY_BLOCKS;
+    released(&mut h, 8, 2_000 * ONE_BBC).unwrap();
+    assert_eq!(h.transfers.len(), 8);
+    assert_eq!(h.transfers.last(), Some(&(RECIP, 2_000 * ONE_BBC)));
+    // Zero is still refused on both paths.
+    assert_eq!(do_lock(&mut h, USER, 0), Err(Error::InvalidArgument));
+    assert_eq!(
+        release_as(&mut h, OP1, &proposal(9, RECIP, 0)),
+        Err(Error::InvalidArgument)
+    );
 }
 
 #[test]
-fn day0_releases_accumulate_toward_daily_cap() {
+fn r6_pause_still_blocks_large_locks_and_releases() {
     let mut h = host();
-    h.height = 0;
-    assert_eq!(remaining(&mut h), DAILY_RELEASE_LIMIT);
-    do_lock(&mut h, USER, 3 * ONE_BBC).unwrap();
-    assert_eq!(remaining(&mut h), DAILY_RELEASE_LIMIT);
-    released(&mut h, 1, 10 * ONE_BBC).unwrap();
-    assert_eq!(remaining(&mut h), DAILY_RELEASE_LIMIT - 10 * ONE_BBC);
-    h.height = 127;
-    released(&mut h, 2, 20 * ONE_BBC).unwrap();
-    assert_eq!(remaining(&mut h), DAILY_RELEASE_LIMIT - 30 * ONE_BBC);
-    h.height = DAY_BLOCKS - 1;
-    released(&mut h, 3, 30 * ONE_BBC).unwrap();
-    assert_eq!(remaining(&mut h), DAILY_RELEASE_LIMIT - 60 * ONE_BBC);
-}
-
-#[test]
-fn daily_cap_is_enforced_at_exactly_1000_bbc_on_every_day() {
-    for start in [0, 1, DAY_BLOCKS] {
-        let mut h = host();
-        h.height = start;
-        let mut burn = 0u8;
-        for _ in 0..9 {
-            burn += 1;
-            released(&mut h, burn, MAX_RELEASE).unwrap();
-        }
-        assert_eq!(remaining(&mut h), 100 * ONE_BBC);
-        let over = proposal(50, RECIP, MAX_RELEASE);
-        released(&mut h, 20, 100 * ONE_BBC - 1).unwrap();
-        assert_eq!(remaining(&mut h), 1);
-        let two = proposal(51, RECIP, 2);
-        release_as(&mut h, OP1, &two).unwrap();
-        assert_eq!(release_as(&mut h, OP2, &two), Err(Error::InvalidState));
-        assert_eq!(remaining(&mut h), 1);
-        released(&mut h, 21, 1).unwrap();
-        assert_eq!(remaining(&mut h), 0);
-        assert_eq!(
-            h.transfers.iter().map(|(_, a)| *a).sum::<u128>(),
-            DAILY_RELEASE_LIMIT
-        );
-        let one = proposal(52, RECIP, 1);
-        release_as(&mut h, OP1, &one).unwrap();
-        assert_eq!(release_as(&mut h, OP2, &one), Err(Error::InvalidState));
-        release_as(&mut h, OP1, &over).unwrap();
-        assert_eq!(release_as(&mut h, OP2, &over), Err(Error::InvalidState));
-        assert_eq!(
-            h.transfers.iter().map(|(_, a)| *a).sum::<u128>(),
-            DAILY_RELEASE_LIMIT
-        );
-    }
-
-    // Ten full 100 BBC releases reach the cap exactly; an eleventh is refused.
-    let mut h = host();
-    h.height = 5;
-    for burn in 0..10u8 {
-        released(&mut h, burn, MAX_RELEASE).unwrap();
-    }
-    assert_eq!(remaining(&mut h), 0);
-    let p = proposal(50, RECIP, 1);
+    h.run(OP1, &[], pause).unwrap();
+    h.run(OP2, &[], pause).unwrap();
+    assert_eq!(
+        do_lock(&mut h, USER, 5_000 * ONE_BBC),
+        Err(Error::InvalidState)
+    );
+    let p = proposal(1, RECIP, 5_000 * ONE_BBC);
+    assert_eq!(release_as(&mut h, OP1, &p), Err(Error::InvalidState));
+    h.run(OP1, &[], unpause).unwrap();
+    h.run(OP3, &[], unpause).unwrap();
+    do_lock(&mut h, USER, 5_000 * ONE_BBC).unwrap();
     release_as(&mut h, OP1, &p).unwrap();
-    assert_eq!(release_as(&mut h, OP2, &p), Err(Error::InvalidState));
-}
-
-#[test]
-fn day0_rollover_resets_daily_cap() {
-    let mut h = host();
-    h.height = 0;
-    for burn in 0..10u8 {
-        released(&mut h, burn, MAX_RELEASE).unwrap();
-    }
-    h.height = DAY_BLOCKS - 1;
-    assert_eq!(remaining(&mut h), 0);
-    let p = proposal(50, RECIP, 40 * ONE_BBC);
-    release_as(&mut h, OP1, &p).unwrap();
-    assert_eq!(release_as(&mut h, OP2, &p), Err(Error::InvalidState));
-
-    h.height = DAY_BLOCKS;
-    assert_eq!(remaining(&mut h), DAILY_RELEASE_LIMIT);
     release_as(&mut h, OP2, &p).unwrap();
-    assert_eq!(remaining(&mut h), DAILY_RELEASE_LIMIT - 40 * ONE_BBC);
-    released(&mut h, 51, 10 * ONE_BBC).unwrap();
-    assert_eq!(remaining(&mut h), DAILY_RELEASE_LIMIT - 50 * ONE_BBC);
-
-    h.height = 2 * DAY_BLOCKS;
-    assert_eq!(remaining(&mut h), DAILY_RELEASE_LIMIT);
-    released(&mut h, 52, MAX_RELEASE).unwrap();
-    assert_eq!(remaining(&mut h), DAILY_RELEASE_LIMIT - MAX_RELEASE);
+    assert_eq!(h.transfers, vec![(RECIP, 5_000 * ONE_BBC)]);
 }
 
 #[test]
-fn day0_legacy_storage_without_rday_still_counts() {
+fn views_report_paused_unlimited_daily_remaining_and_day_index() {
     let mut h = host();
-    h.height = 10;
-    released(&mut h, 1, 30 * ONE_BBC).unwrap();
-    // Simulate storage written by the old vault during day 0.
-    h.storage_remove(b"rday");
-    assert_eq!(remaining(&mut h), DAILY_RELEASE_LIMIT - 30 * ONE_BBC);
-    released(&mut h, 2, 20 * ONE_BBC).unwrap();
-    assert_eq!(remaining(&mut h), DAILY_RELEASE_LIMIT - 50 * ONE_BBC);
-    assert_eq!(h.storage_read(b"rday", &mut [0u8; 8]).unwrap(), Some(8));
+    assert_eq!(view(&mut h, paused, &[], 0).unwrap(), vec![0]);
+    assert_eq!(
+        view(&mut h, daily_remaining, &[], 0).unwrap(),
+        u128::MAX.to_le_bytes()
+    );
+    assert_eq!(
+        view(&mut h, day_index, &[], 0).unwrap(),
+        (10_000u64 / DAY_BLOCKS).to_le_bytes()
+    );
+    released(&mut h, 1, 3_000 * ONE_BBC).unwrap();
+    assert_eq!(
+        view(&mut h, daily_remaining, &[], 0).unwrap(),
+        u128::MAX.to_le_bytes()
+    );
+    h.height += DAY_BLOCKS;
+    assert_eq!(
+        view(&mut h, day_index, &[], 0).unwrap(),
+        (10_000u64 / DAY_BLOCKS + 1).to_le_bytes()
+    );
+    h.run(OP1, &[], pause).unwrap();
+    h.run(OP2, &[], pause).unwrap();
+    assert_eq!(view(&mut h, paused, &[], 0).unwrap(), vec![1]);
+}
+
+#[test]
+fn r6_wind_down_needs_two_operators_and_stops_only_locks() {
+    let mut h = host();
+    assert_eq!(view(&mut h, winding_down, &[], 0).unwrap(), vec![0]);
+    // Strangers cannot vote.
+    assert_eq!(h.run(STRANGER, &[], wind_down), Err(Error::Unauthorized));
+    h.run(OP1, &[], wind_down).unwrap();
+    // One vote is not enough, and the same operator cannot vote twice.
+    assert_eq!(h.run(OP1, &[], wind_down), Err(Error::AlreadyExists));
+    assert_eq!(view(&mut h, winding_down, &[], 0).unwrap(), vec![0]);
+    do_lock(&mut h, USER, ONE_BBC).unwrap();
+    let (_, data) = h.events.last().unwrap().clone();
+    assert_eq!(data[60..], ONE_BBC.to_le_bytes());
+
+    h.run(OP3, &[], wind_down).unwrap();
+    assert_eq!(view(&mut h, winding_down, &[], 0).unwrap(), vec![1]);
+    assert!(
+        h.events
+            .iter()
+            .any(|(t, d)| *t == WOUND_DOWN && d.is_empty())
+    );
+    // New locks are refused; releases still work, including large ones.
+    assert_eq!(do_lock(&mut h, USER, ONE_BBC), Err(Error::InvalidState));
+    released(&mut h, 1, 2_000 * ONE_BBC).unwrap();
+    assert_eq!(h.transfers, vec![(RECIP, 2_000 * ONE_BBC)]);
+    // One-way: further wind-down votes are refused and it stays on.
+    assert_eq!(h.run(OP2, &[], wind_down), Err(Error::InvalidState));
+    // Pause and unpause still work and do not clear wind-down.
+    h.run(OP1, &[], pause).unwrap();
+    h.run(OP2, &[], pause).unwrap();
+    assert_eq!(
+        release_as(&mut h, OP1, &proposal(2, RECIP, ONE_BBC)),
+        Err(Error::InvalidState)
+    );
+    h.run(OP2, &[], unpause).unwrap();
+    h.run(OP3, &[], unpause).unwrap();
+    released(&mut h, 2, ONE_BBC).unwrap();
+    assert_eq!(view(&mut h, winding_down, &[], 0).unwrap(), vec![1]);
+    assert_eq!(do_lock(&mut h, USER, ONE_BBC), Err(Error::InvalidState));
+}
+
+#[test]
+fn r6_wind_down_vote_event_and_input_checks() {
+    let mut h = host();
+    h.run(OP2, &[], wind_down).unwrap();
+    let (t, data) = h.events.last().unwrap().clone();
+    assert_eq!(t, VOTE);
+    assert_eq!(data, vec![4, 1, 2]);
+    assert_eq!(h.run(OP1, &[1], wind_down), Err(Error::InvalidArgument));
+    h.value = 1;
+    assert_eq!(h.run(OP1, &[], wind_down), Err(Error::InvalidArgument));
+    h.value = 0;
+    assert_eq!(
+        view(&mut h, winding_down, &[1], 0),
+        Err(Error::InvalidArgument)
+    );
 }

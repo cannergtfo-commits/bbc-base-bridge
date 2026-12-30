@@ -8,6 +8,7 @@ import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { encodeBbcAddress } from './bech32m.mjs';
+import { testKeystore } from './test-keystore.mjs';
 
 const realFetch = globalThis.fetch;
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bbc-r2-'));
@@ -35,8 +36,8 @@ const baseEnv = {
   VAULT_HEX,
   TOKEN: '0x' + '11'.repeat(20),
   EVM_CHAIN_ID: '84532',
-  OPERATOR_KEY: '0x' + '01'.repeat(32), // throwaway test key
-  ALLOW_PLAINTEXT_OPERATOR_KEY: '1', // BR1-4: local tests only
+  ...testKeystore(),
+  ENABLE_RELEASE_CMD: '1',
   START_HEIGHT: '100',
   EVM_RPC: 'http://127.0.0.1:1',
   EVM_START_BLOCK: '0',

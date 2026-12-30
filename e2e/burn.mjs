@@ -28,7 +28,7 @@ if (!/^0x[0-9a-fA-F]{64}$/.test(bbcTo)) throw new Error('bbc-to must be 32 bytes
 const amountArg = arg('amount');
 if (typeof amountArg !== 'string' || !/^[1-9][0-9]*$/.test(amountArg)) throw new Error('--amount must be a positive decimal integer');
 const amount = BigInt(amountArg);
-if (amount > 100n * 10n ** 18n) throw new Error('--amount exceeds MAX_BURN (100 BBC)');
+if (amount > (1n << 128n) - 1n) throw new Error('--amount exceeds the BBC vault amount encoding (uint128)');
 const deploy = JSON.parse(fs.readFileSync(path.join(here, 'sepolia-deploy.json'), 'utf8'));
 const vault = (deploy.vault_hex.startsWith('0x') ? deploy.vault_hex : '0x' + deploy.vault_hex).toLowerCase();
 if (bbcTo.toLowerCase() === vault) throw new Error('bbc-to must not be the vault');

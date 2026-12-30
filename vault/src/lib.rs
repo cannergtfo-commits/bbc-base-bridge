@@ -17,18 +17,17 @@
 //!
 //! Read-only views (call with `bbc_call`; all reject attached value):
 //! - `paused()`          -> 1 byte: 1 if paused, else 0.
-//! - `daily_remaining()` -> u128 LE: release allowance left in the current day.
+//! - `daily_remaining()` -> u128 LE: always u128::MAX; the daily release cap is removed.
 //! - `day_index()`       -> u64 LE: current day index (block height / 2,880).
 //! - `released(burn_id[32])` -> u8: 1 if the burn was released, else 0 (current tip).
 //!
 //! The first three views reject input; `released` requires exactly 32 bytes.
 //!
-//! Brakes (match `evm/WrappedBBC.sol`): per-tx cap 100 BBC on lock, release and burn;
-//! 1,000 BBC per day release cap (day = block height / 2,880, i.e. 24 h of 30 s blocks);
-//! operator pause.
+//! Brakes: operator pause only. The per-transaction and daily caps were removed in round 6
+//! by the user's decision; the Base token must be deployed with matching (no) caps.
 //!
-//! Limits: trusted 2-of-3 custody. Any two operators can release to any address, within
-//! the caps, and can pause or unpause. There is no upgrade path. Operators are compiled in.
+//! Limits: trusted 2-of-3 custody. Any two operators can release to any address, with no
+//! amount cap, and can pause or unpause. There is no upgrade path. Operators are compiled in.
 //!
 //! Errors: SDK codes (Decode 1, Overflow 2, Unauthorized 3, AlreadyExists 5,
 //! InvalidState 7, InvalidArgument 9).
@@ -48,6 +47,8 @@ pub const PAUSED: Topic = topic("VaultPaused");
 pub const UNPAUSED: Topic = topic("VaultUnpaused");
 /// Vote-recorded event topic.
 pub const VOTE: Topic = topic("VaultVote");
+/// Round 6: emitted once when the 2-of-3 wind-down vote completes.
+pub const WOUND_DOWN: Topic = topic("VaultWoundDown");
 
 /// SET BEFORE BUILDING: three separate operator addresses. Fixed in code, so no admin key.
 /// While these are the zero placeholder (or not distinct) every entry point refuses.
@@ -69,18 +70,18 @@ fn operators() -> [Addr; 3] {
 }
 const THRESHOLD: u32 = 2;
 
+#[cfg(test)]
 const ONE_BBC: u128 = 1_000_000_000_000_000_000;
-/// Per-transaction cap on locks and releases: 100 BBC. Must equal the token's MAX_BURN.
-pub const MAX_LOCK: u128 = 100 * ONE_BBC;
-/// Per-transaction release cap (same as MAX_LOCK).
-pub const MAX_RELEASE: u128 = MAX_LOCK;
-/// Release cap per day: 1,000 BBC. Must equal the token's DAILY_MINT_LIMIT.
-pub const DAILY_RELEASE_LIMIT: u128 = 1_000 * ONE_BBC;
-/// Blocks per day at the 30 s target block time.
+
+/// Round 6: the per-transaction and daily lock/release caps are removed, per the user's
+/// decision that nobody should be unable to move coins on or off the bridge. Locks and
+/// releases only require a non-zero amount. Pause (2-of-3 operators) is kept.
+/// Blocks per day at the 30 s target block time (used only by the day_index view).
 pub const DAY_BLOCKS: u64 = 2_880;
 
 const K_PAUSE_VOTE: u8 = 2;
 const K_UNPAUSE_VOTE: u8 = 3;
+const K_WIND_DOWN_VOTE: u8 = 4;
 
 /// True when three distinct, non-zero operators are compiled in.
 fn operators_configured() -> bool {
@@ -108,6 +109,12 @@ fn is_paused(h: &impl Host) -> Result<bool> {
     Ok(get_array::<1>(h, b"paused")?.is_some_and(|v| v[0] == 1))
 }
 
+/// Round 6 wind-down: once set by a 2-of-3 operator vote, new locks are refused while
+/// releases keep working. One-way: there is no entry point that clears it.
+fn is_winding_down(h: &impl Host) -> Result<bool> {
+    Ok(get_array::<1>(h, b"winddown")?.is_some_and(|v| v[0] == 1))
+}
+
 fn no_input_no_value(h: &impl Host) -> Result<()> {
     if h.input_len() != 0 || h.value() != 0 {
         return Err(Error::InvalidArgument);
@@ -120,7 +127,7 @@ pub fn lock(h: &mut impl Host) -> Result<()> {
     if !operators_configured() {
         return Err(Error::InvalidState);
     }
-    if is_paused(h)? {
+    if is_paused(h)? || is_winding_down(h)? {
         return Err(Error::InvalidState);
     }
     let mut to = [0u8; 20];
@@ -128,7 +135,7 @@ pub fn lock(h: &mut impl Host) -> Result<()> {
         return Err(Error::InvalidArgument);
     }
     let amount = h.value();
-    if amount == 0 || amount > MAX_LOCK {
+    if amount == 0 {
         return Err(Error::InvalidArgument);
     }
     let nonce = get_u64(h, b"nonce")?;
@@ -140,24 +147,6 @@ pub fn lock(h: &mut impl Host) -> Result<()> {
     w.put(&to)?;
     w.u128(amount)?;
     h.emit(&LOCKED, &ev);
-    Ok(())
-}
-
-/// Charge `amount` against today's release cap. Day = height / DAY_BLOCKS.
-fn charge_daily(h: &mut impl Host, amount: u128) -> Result<()> {
-    let day = h
-        .block_height()
-        .checked_div(DAY_BLOCKS)
-        .ok_or(Error::InvalidState)?;
-    let used = released_on_day(h, day)?;
-    let next = used.checked_add(amount).ok_or(Error::Overflow)?;
-    if next > DAILY_RELEASE_LIMIT {
-        return Err(Error::InvalidState);
-    }
-    // Always write the 8 bytes: set_u64 deletes the key when the value is 0, which
-    // made day 0 look like a new day on every release.
-    h.storage_write(b"rday", &day.to_le_bytes());
-    h.storage_write(b"rsum", &next.to_le_bytes());
     Ok(())
 }
 
@@ -179,7 +168,7 @@ pub fn release(h: &mut impl Host) -> Result<()> {
     let burn_id = r.addr()?;
     let to = r.addr()?;
     let amount = r.u128()?;
-    if to == [0; 32] || to == h.self_address() || amount == 0 || amount > MAX_RELEASE {
+    if to == [0; 32] || to == h.self_address() || amount == 0 {
         return Err(Error::InvalidArgument);
     }
 
@@ -213,7 +202,6 @@ pub fn release(h: &mut impl Host) -> Result<()> {
         h.emit(&VOTE, &ev);
         return Ok(());
     }
-    charge_daily(h, amount)?;
     h.storage_write(&done, &[1]);
     h.storage_remove(&vote);
     h.emit(&RELEASED, &buf);
@@ -269,6 +257,39 @@ pub fn unpause(h: &mut impl Host) -> Result<()> {
     vote_pause(h, K_UNPAUSE_VOTE)
 }
 
+/// `wind_down()`: 2-of-3 operator vote to stop new locks. Releases, pause and unpause are
+/// unaffected. Irreversible.
+pub fn wind_down(h: &mut impl Host) -> Result<()> {
+    no_input_no_value(h)?;
+    let bit = operator_index(&h.caller())?;
+    if is_winding_down(h)? {
+        return Err(Error::InvalidState);
+    }
+    let key = [b'V', K_WIND_DOWN_VOTE];
+    let prev = get_array::<1>(h, &key)?.map_or(0, |v| v[0]);
+    let mask = 1u8.checked_shl(u32::from(bit)).ok_or(Error::Overflow)?;
+    if prev & mask != 0 {
+        return Err(Error::AlreadyExists);
+    }
+    let votes = prev | mask;
+    if votes.count_ones() < THRESHOLD {
+        h.storage_write(&key, &[votes]);
+        h.emit(&VOTE, &[K_WIND_DOWN_VOTE, bit, votes]);
+        return Ok(());
+    }
+    h.storage_remove(&key);
+    h.storage_write(b"winddown", &[1]);
+    h.emit(&WOUND_DOWN, &[]);
+    Ok(())
+}
+
+/// View: `winding_down()` -> 1 byte (1 winding down, 0 not).
+pub fn winding_down(h: &mut impl Host) -> Result<()> {
+    no_input_no_value(h)?;
+    h.set_return(&[u8::from(is_winding_down(h)?)]);
+    Ok(())
+}
+
 /// View: `released(burn_id[32])` -> u8: 1 if `D || burn_id` exists, else 0.
 pub fn released(h: &mut impl Host) -> Result<()> {
     let mut burn_id = [0u8; 32];
@@ -290,29 +311,17 @@ pub fn paused(h: &mut impl Host) -> Result<()> {
     Ok(())
 }
 
-/// Release amount already charged on day `day` (0 if the stored day differs).
-fn released_on_day(h: &impl Host, day: u64) -> Result<u128> {
-    let sum = get_array::<16>(h, b"rsum")?;
-    match get_array::<8>(h, b"rday")? {
-        Some(b) if u64::from_le_bytes(b) == day => Ok(sum.map(u128::from_le_bytes).unwrap_or(0)),
-        // Vaults written before the fix deleted `rday` on day 0. rsum alone means day 0.
-        None if day == 0 => Ok(sum.map(u128::from_le_bytes).unwrap_or(0)),
-        _ => Ok(0),
-    }
-}
-
 fn current_day(h: &impl Host) -> Result<u64> {
     h.block_height()
         .checked_div(DAY_BLOCKS)
         .ok_or(Error::InvalidState)
 }
 
-/// View: `daily_remaining()` -> u128 LE, the release allowance left today.
+/// View: `daily_remaining()` -> u128 LE. Kept for compatibility. The daily release cap is
+/// removed, so this always returns u128::MAX (no daily limit).
 pub fn daily_remaining(h: &mut impl Host) -> Result<()> {
     no_input_no_value(h)?;
-    let used = released_on_day(h, current_day(h)?)?;
-    let left = DAILY_RELEASE_LIMIT.saturating_sub(used);
-    h.set_return(&left.to_le_bytes());
+    h.set_return(&u128::MAX.to_le_bytes());
     Ok(())
 }
 
@@ -330,6 +339,8 @@ bbc_contract_env::export!(
     pause,
     unpause,
     paused,
+    wind_down,
+    winding_down,
     daily_remaining,
     day_index,
     released

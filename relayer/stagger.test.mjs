@@ -8,6 +8,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { encodeBbcAddress } from './bech32m.mjs';
+import { testKeystore } from './test-keystore.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const VAULT_HEX = '0x' + 'ab'.repeat(32);
@@ -109,8 +110,8 @@ function run(ctx, { index, stagger, steps, chain = {}, state }) {
     VAULT, VAULT_HEX,
     TOKEN: '0x' + '11'.repeat(20),
     EVM_CHAIN_ID: '84532',
-    OPERATOR_KEY: '0x' + '01'.repeat(32),
-    ALLOW_PLAINTEXT_OPERATOR_KEY: '1',
+    ...testKeystore(),
+    ENABLE_RELEASE_CMD: '1',
     START_HEIGHT: '100',
     EVM_RPC: 'http://127.0.0.1:1',
     EVM_START_BLOCK: '0',

@@ -32,14 +32,33 @@ const env = process.env;
 for (const k of ['BBC_RPC', 'BBC_CHAIN_ID', 'BBC_GENESIS_ID', 'VAULT', 'VAULT_HEX', 'TOKEN', 'EVM_CHAIN_ID', 'START_HEIGHT', 'EVM_RPC', 'EVM_START_BLOCK']) {
   if (!env[k]) throw new Error('missing env ' + k);
 }
-// BR1-4 / M-3: keystore only. A plaintext OPERATOR_KEY is refused unless the explicit
-// test-only flag ALLOW_PLAINTEXT_OPERATOR_KEY=1 is set.
+// BR1-4: the plaintext OPERATOR_KEY fallback is removed on every chain, including regtest.
+// ALLOW_PLAINTEXT_OPERATOR_KEY no longer has any effect. Use an encrypted V3 keystore.
 const keystoreConfigured = Boolean(env.OPERATOR_KEYSTORE_FILE && env.OPERATOR_KEYSTORE_PASSWORD_FILE);
-if (env.OPERATOR_KEY && env.ALLOW_PLAINTEXT_OPERATOR_KEY !== '1') {
-  throw new Error('refusing plaintext OPERATOR_KEY: use OPERATOR_KEYSTORE_FILE + OPERATOR_KEYSTORE_PASSWORD_FILE (ALLOW_PLAINTEXT_OPERATOR_KEY=1 is for local tests only)');
+if (env.OPERATOR_KEY) {
+  throw new Error('refusing plaintext OPERATOR_KEY: the plaintext fallback is removed; use OPERATOR_KEYSTORE_FILE + OPERATOR_KEYSTORE_PASSWORD_FILE');
 }
-if (!keystoreConfigured && !(env.OPERATOR_KEY && env.ALLOW_PLAINTEXT_OPERATOR_KEY === '1')) {
+if (!keystoreConfigured) {
   throw new Error('missing operator key: set OPERATOR_KEYSTORE_FILE + OPERATOR_KEYSTORE_PASSWORD_FILE');
+}
+
+// INT2-1: releases run only when RELEASE_CMD is set AND ENABLE_RELEASE_CMD=1.
+if (env.ENABLE_RELEASE_CMD !== undefined && env.ENABLE_RELEASE_CMD !== '' && !['0', '1'].includes(env.ENABLE_RELEASE_CMD)) {
+  throw new Error('ENABLE_RELEASE_CMD must be 0, 1 or unset');
+}
+// Read at call time so the gate reflects the environment submit() sees.
+function releasesEnabled() {
+  return Boolean(env.RELEASE_CMD) && env.ENABLE_RELEASE_CMD === '1';
+}
+function releaseGateMessage() {
+  if (releasesEnabled()) return 'releases ENABLED: RELEASE_CMD is set and ENABLE_RELEASE_CMD=1';
+  if (env.RELEASE_CMD && env.ENABLE_RELEASE_CMD !== '1') {
+    return 'releases DISABLED: RELEASE_CMD is set but ENABLE_RELEASE_CMD is not 1; no release will be signed or broadcast';
+  }
+  if (!env.RELEASE_CMD && env.ENABLE_RELEASE_CMD === '1') {
+    return 'releases DISABLED: ENABLE_RELEASE_CMD=1 but RELEASE_CMD is unset; no release will be signed or broadcast';
+  }
+  return 'releases DISABLED: RELEASE_CMD is unset and ENABLE_RELEASE_CMD is not 1; no release will be signed or broadcast';
 }
 
 function strip0xSafe(s) { return String(s ?? '').trim().replace(/^0x/i, '').toLowerCase(); }
@@ -93,7 +112,10 @@ const OPERATOR_INDEX = Number(env.OPERATOR_INDEX);
 export const RELEASE_STATES = ['pending', 'sent', 'confirmed', 'failed_retryable', 'final_already_released'];
 const DONE_STATES = new Set(['confirmed', 'final_already_released']);
 const ONE_BBC = 10n ** 18n;
-const MAX_RELEASE = 100n * ONE_BBC; // vault MAX_RELEASE / token MAX_BURN
+// Round 6: the per-transaction and daily caps are removed by the user's decision. A burn is
+// held for manual review only if its amount is not a positive integer that fits the u128
+// amount field of the vault release payload (16 bytes little-endian).
+const MAX_U128 = (1n << 128n) - 1n;
 
 // M-4: Decode VAULT bech32m at startup and verify it matches VAULT_HEX.
 const vaultAddr = env.VAULT.trim().toLowerCase();
@@ -184,7 +206,7 @@ function loadOperatorAccount() {
     const wallet = Wallet.fromEncryptedJsonSync(json, pass);
     return privateKeyToAccount(wallet.privateKey);
   }
-  return privateKeyToAccount(env.OPERATOR_KEY);
+  throw new Error('refusing plaintext OPERATOR_KEY: the plaintext fallback is removed');
 }
 
 const strip0x = (s) => String(s ?? '').replace(/^0x/, '').toLowerCase();
@@ -491,8 +513,8 @@ async function pollBurns(client = evm) {
     if (!/^0x[0-9a-f]{64}$/.test(bbcTo)) manualReason = 'bbcTo is not 32-byte hex';
     else if (bbcTo === VAULT_HEX) manualReason = 'bbcTo is the vault itself (vault.release refuses it)';
     else if (/^0x0{64}$/.test(bbcTo)) manualReason = 'bbcTo is the zero address';
-    else if (typeof args.amount !== 'bigint' || args.amount <= 0n || args.amount > MAX_RELEASE) {
-      manualReason = 'amount out of range (0, 100 BBC]';
+    else if (typeof args.amount !== 'bigint' || args.amount <= 0n || args.amount > MAX_U128) {
+      manualReason = 'amount is not a positive integer within u128';
     }
     if (manualReason) {
       console.error('!!! ALERT: release', String(args.burnNonce), 'marked manual_review:', manualReason, '- see docs/MANUAL-REVIEW.md');
@@ -775,7 +797,7 @@ function setReleaseState(r, st) {
 // confirmed VaultReleased for the burn. Pending txids are tracked and never re-sent while
 // they can still be included.
 async function submit() {
-  if (!env.RELEASE_CMD) return;
+  if (!releasesEnabled()) return;
   for (const r of Object.values(state.releases)) {
     let st = releaseState(r);
     if (DONE_STATES.has(st) || st === 'manual_review') continue;
@@ -1049,6 +1071,7 @@ if (isMain) {
     res.writeHead(404, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ error: 'not found' }));
   }).listen(Number(env.PORT || 8787), env.HOST || '127.0.0.1');
+  console.log(releaseGateMessage());
 
   for (;;) {
     for (const job of [poll, pollBurns, submit, submitClaims]) {

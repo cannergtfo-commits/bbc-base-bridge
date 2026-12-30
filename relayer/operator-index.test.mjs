@@ -8,6 +8,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { encodeBbcAddress } from './bech32m.mjs';
+import { testKeystore } from './test-keystore.mjs';
 
 const relayer = fileURLToPath(new URL('./relayer.mjs', import.meta.url));
 const addr = (b, hrp = 'rbbc') => encodeBbcAddress(hrp, b.repeat(32));
@@ -38,8 +39,7 @@ async function start(overrides = {}, releases = '') {
     EVM_RPC: 'http://127.0.0.1:1',
     EVM_START_BLOCK: '0',
     START_HEIGHT: '0',
-    OPERATOR_KEY: '0x' + '01'.repeat(32), // throwaway test key
-    ALLOW_PLAINTEXT_OPERATOR_KEY: '1',
+    ...testKeystore(),
     SUBMIT_CLAIMS: '0',
     RELEASE_CMD: releases,
     STATE_FILE: path.join(dir, 'state.json'),
