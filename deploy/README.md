@@ -50,7 +50,7 @@ A second call to enterWindDown reverts, so the guardian cannot overwrite or rais
 
 **Required** read-only helper for every enterWindDown and raiseCutoff call (see [wind-down runbook](../docs/WIND-DOWN-RUNBOOK.md)): `node deploy/winddown-calldata.mjs <deployment.json>` reads the pinned BBC vault and prints enterWindDown calldata after the wind-down block has the node's recommended confirmations. Add `--wait` to wait for finality. Add `--raise` to generate delayed timelock correction calldata up to the vault cutoff, or `--raise <newCutoffNonce>` for a smaller increase. The helper sends no transactions.
 
-The vault source is the reviewed r6 vault, cw/hardening-r6 at 23479426ea756f99f05091bca6924581daa6cac7, approved by the head of security.
+The original unified vault source was the r6 vault at 23479426ea756f99f05091bca6924581daa6cac7, reviewed for regtest end-to-end testing. The current vault source includes the unreviewed changes from 55600c5. The existing regtest end-to-end test remains on the original deployed vault.
 
 There are no per-transaction or daily caps at deployment. The token constructor takes no cap parameters. Obsolete PER_TX_CAP and DAILY_CAP inputs are rejected to catch stale configurations. Emergency limits use separate OpenZeppelin 5.7.0 RefillingBucket limiters for claims and burns, refilling fully every 24 hours.
 

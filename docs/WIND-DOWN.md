@@ -69,7 +69,7 @@ The Base token should stop minting claims for locks with `lockNonce >= cutoff_no
 
 ## Sync status
 
-The vault source is the r6 vault reviewed by the head of security: cw/hardening-r6 at 23479426ea756f99f05091bca6924581daa6cac7. Mainnet deployment still requires the head of security's review of the unified commit and the final deployment configuration, plus the user's approval.
+The original unified vault source was the r6 vault at 23479426ea756f99f05091bca6924581daa6cac7, reviewed for regtest end-to-end testing. The current vault source includes the unreviewed changes from 55600c5. The existing regtest end-to-end test remains on the original deployed vault. Mainnet deployment still requires the head of security's review of the unified commit and the final deployment configuration, plus the user's approval.
 
 ## Base wind-down
 
