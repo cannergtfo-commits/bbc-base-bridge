@@ -35,3 +35,14 @@ The cutoff is recorded once and does not change later.
 ## Base side
 
 The Base token should stop minting claims for locks with `lockNonce >= cutoff_nonce` once `active` is 1, and keep accepting claims for locks with `lockNonce < cutoff_nonce`, so locks made before wind-down are not stranded. Burns stay open. This is for Techno's token.
+
+## Relayer claim guard
+
+Before signing each claim, the relayer reads the current `wind_down()` view. While
+`active` is 1, it refuses to sign claims whose `lockNonce >= cutoff_nonce` and still signs
+earlier locks. Refused locks are logged and skipped so they do not block other claims.
+If the view is unavailable or malformed, signing fails and the scan cursor does not advance;
+the relayer retries on the next poll. The relayer rechecks staged claims before publishing
+them and applies the same rules when serving stored claims over HTTP or submitting them.
+Releases do not depend on this view. This relayer requires a vault that implements
+`wind_down()`; older vaults without it cannot produce claims.

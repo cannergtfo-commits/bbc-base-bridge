@@ -72,6 +72,8 @@ const defaultFetch = async (_url, init) => {
     };
   } else if (method === 'bbc_getLogs') {
     result = pages.shift();
+  } else if (method === 'bbc_call' && params.entry === 'wind_down') {
+    result = { ok: true, output: '00'.repeat(17), error: null };
   } else throw new Error('unexpected ' + method);
   const text = JSON.stringify({ jsonrpc: '2.0', id: 1, result });
   return { ok: true, status: 200, headers: { get: () => null }, text: async () => text, json: async () => JSON.parse(text) };
