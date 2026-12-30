@@ -13,8 +13,8 @@
 | Operator | Host | OS / Supervision | Local BBC Node | Independent Base RPC Provider (`H-4`) |
 |---|---|---|---|---|
 | **Operator 1** | Cloud server (`<OPERATOR_1_HOST>`) | Linux `systemd` (`bbc-bridge-relayer.service`, non-root user `bbc-bridge`) | Loopback `127.0.0.1:8645` archive node (do **not** alter `bbc-node` or `<OTHER_COLOCATED_SERVICE>` without explicit OK) | Primary: Alchemy (Base); Fallback: `https://mainnet.base.org` |
-| **Operator 2** | <OPERATOR_2_HOST> | Windows Service / Scheduled Task (or WSL2 systemd) | Local loopback BBC node | Primary: QuickNode or Infura (Base); Fallback: `https://base.drpc.org` |
-| **Operator 3** | <OPERATOR_3_HOST> | Dedicated non-admin user service | Local loopback BBC node | Primary: `https://base-rpc.publicnode.com`; Fallback: `https://1rpc.io/base` |
+| **Operator 2** | `<OPERATOR_2_HOST>` | Windows Service / Scheduled Task (or WSL2 systemd) | Local loopback BBC node | Primary: QuickNode or Infura (Base); Fallback: `https://base.drpc.org` |
+| **Operator 3** | `<OPERATOR_3_HOST>` | Dedicated non-admin user service | Local loopback BBC node | Primary: `https://base-rpc.publicnode.com`; Fallback: `https://1rpc.io/base` |
 
 ### Mitigating Correlated 2-of-3 Failure (`H-4`)
 - **Independent Base RPCs:** Each operator uses a different primary Base RPC provider so a single compromised/stale RPC cannot spoof finalized `Burned` events to 2 operators simultaneously.

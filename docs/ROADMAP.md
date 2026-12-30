@@ -13,7 +13,7 @@ independent audit, and the user's explicit OK. Target host: `bridge.blazarforce.
   caps) and can pause or unpause the vault. The guardian on Base can pause the token. There is no
   upgrade path and no way to recover from two compromised operators beyond the caps and pauses.
 - **Operator separation.** The three operators must run on separate machines with separate keys:
-  <OPERATOR_1_HOST>, <OPERATOR_2_HOST>, and <OPERATOR_3_HOST>. Running them all on one
+  `<OPERATOR_1_HOST>`, `<OPERATOR_2_HOST>`, and `<OPERATOR_3_HOST>`. Running them all on one
   machine would make it effectively a 1-of-1 bridge. Each operator runs its own BBC node.
 - **PoW reorg risk.** BBC is proof of work and hashrate is low during beta, so an attacker who
   briefly out-mines the network could reverse a lock after wBBC was minted, or reverse a release.
