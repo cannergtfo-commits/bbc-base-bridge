@@ -686,6 +686,43 @@ fn burn_released(
     }
 }
 
+/// Round 3: decision right before broadcasting a release vote.
+#[derive(Debug, PartialEq, Eq)]
+enum PreBroadcast {
+    /// The burn is not released at the current tip: broadcast.
+    Send,
+    /// A confirmed VaultReleased exists for this burn: nothing to send.
+    AlreadyReleased,
+    /// The view says released, but not with 120 confirmations yet: do not send, retry later.
+    ReleasedUnconfirmed,
+}
+
+/// Round 3: re-check `released(burn_id)` via bbc_call immediately before broadcasting a
+/// release vote, so a vote that lost the race to another operator's release is not sent
+/// only to revert on chain. The view reads the current tip, so a positive view is only
+/// reported as already released when the existing confirmed check (120 confirmations,
+/// CW2-1 tip-stable) agrees. A view error fails closed: nothing is broadcast.
+fn prebroadcast_release_check(
+    url: &str,
+    vault: &str,
+    burn_id_hex: &str,
+    min_confs: u64,
+) -> Result<PreBroadcast, String> {
+    match released_view(url, vault, burn_id_hex) {
+        Ok(false) => Ok(PreBroadcast::Send),
+        Ok(true) => {
+            let best = read_tip(url)?.height;
+            match burn_released(url, vault, burn_id_hex, best, min_confs)? {
+                Released::Yes => Ok(PreBroadcast::AlreadyReleased),
+                Released::No | Released::Unknown => Ok(PreBroadcast::ReleasedUnconfirmed),
+            }
+        }
+        Err(ViewError::Unavailable(e) | ViewError::Malformed(e)) => {
+            Err(format!("released view before broadcast failed: {e}"))
+        }
+    }
+}
+
 enum Outcome {
     Confirmed,
     AlreadyReleased,
@@ -951,6 +988,28 @@ fn main() {
         );
         // H-1: a dry run must never look like a completed release to the relayer.
         exit(EXIT_DRY_RUN);
+    }
+    // Round 3: re-check released(burn_id) immediately before broadcasting a release vote.
+    if call.entry == "release" {
+        match prebroadcast_release_check(&url, &vault_str, &burn_id_hex, min_confs) {
+            Ok(PreBroadcast::Send) => {}
+            Ok(PreBroadcast::AlreadyReleased) => {
+                println!("release_status already_released");
+                println!("already released (confirmed VaultReleased); nothing to do");
+                return;
+            }
+            Ok(PreBroadcast::ReleasedUnconfirmed) => {
+                println!("release_status pending");
+                fail(
+                    EXIT_PENDING,
+                    "released view is positive but no confirmed VaultReleased yet; not broadcasting, retry later",
+                );
+            }
+            Err(e) => {
+                println!("release_status pending");
+                fail(4, &format!("not broadcasting: {e}"));
+            }
+        }
     }
     if let Err(e) = rpc(&url, "bbc_sendRawTransaction", json!({"tx": raw})) {
         // The node may have accepted it anyway; report pending so the caller tracks txid.
@@ -1645,5 +1704,28 @@ mod tests {
             _ => ok(json!({"items": [], "next_cursor": null})),
         });
         assert!(burn_released(&n.url, "bbc1vault", &burn, 50_000, 120).is_err());
+    }
+    #[test]
+    fn r3_prebroadcast_recheck_skips_released_burn() {
+        let burn = "aa".repeat(32);
+        let run = |n: &FakeNode| prebroadcast_release_check(&n.url, "bbc1vault", &burn, 120);
+
+        // Not released: broadcast.
+        let n = chain_with_release(None, None);
+        assert_eq!(run(&n).unwrap(), PreBroadcast::Send);
+
+        // Released deep (log at height 3, tip 50,000): already released, do not broadcast.
+        let n = chain_with_release(Some(3), None);
+        assert_eq!(run(&n).unwrap(), PreBroadcast::AlreadyReleased);
+
+        // Released, but only 2 confirmations deep: do not broadcast, stay pending.
+        let n = chain_with_release(Some(50_000 - 1), None);
+        assert_eq!(run(&n).unwrap(), PreBroadcast::ReleasedUnconfirmed);
+
+        // View unavailable or malformed: error, so the caller does not broadcast.
+        for legacy in ["bad-entry", "transport", "malformed"] {
+            let n = chain_with_release(None, Some(legacy));
+            assert!(run(&n).is_err(), "{legacy}");
+        }
     }
 }
