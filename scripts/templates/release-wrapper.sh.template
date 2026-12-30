@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Release/pause wrapper template for one operator. Paths and public values only, no secrets.
 # Fill every <...> placeholder. The relayer runs this as RELEASE_CMD with the payload as argv.
-# Manual use: release-opN.sh pause --yes | unpause --yes | wind_down --yes | --manual <payload> --yes
+# Manual use: release-opN.sh pause --yes | unpause --yes | enter_wind_down --yes | --manual <payload> --yes
 set -uo pipefail
 umask 077
 

@@ -257,9 +257,9 @@ pub fn unpause(h: &mut impl Host) -> Result<()> {
     vote_pause(h, K_UNPAUSE_VOTE)
 }
 
-/// `wind_down()`: 2-of-3 operator vote to stop new locks. Releases, pause and unpause are
+/// `enter_wind_down()`: 2-of-3 operator vote to stop new locks. Releases, pause and unpause are
 /// unaffected. Irreversible.
-pub fn wind_down(h: &mut impl Host) -> Result<()> {
+pub fn enter_wind_down(h: &mut impl Host) -> Result<()> {
     no_input_no_value(h)?;
     let bit = operator_index(&h.caller())?;
     if is_winding_down(h)? {
@@ -278,15 +278,35 @@ pub fn wind_down(h: &mut impl Host) -> Result<()> {
         return Ok(());
     }
     h.storage_remove(&key);
+    // Record the cutoff: the next lock nonce, and the height of the completing vote.
+    // Every lock with nonce < cutoff nonce was made before wind-down.
+    let cutoff_nonce = get_u64(h, b"nonce")?;
+    let cutoff_height = h.block_height();
     h.storage_write(b"winddown", &[1]);
-    h.emit(&WOUND_DOWN, &[]);
+    h.storage_write(b"wdnonce", &cutoff_nonce.to_le_bytes());
+    h.storage_write(b"wdheight", &cutoff_height.to_le_bytes());
+    let mut ev = [0u8; 16];
+    ev[..8].copy_from_slice(&cutoff_nonce.to_le_bytes());
+    ev[8..].copy_from_slice(&cutoff_height.to_le_bytes());
+    h.emit(&WOUND_DOWN, &ev);
     Ok(())
 }
 
-/// View: `winding_down()` -> 1 byte (1 winding down, 0 not).
-pub fn winding_down(h: &mut impl Host) -> Result<()> {
+/// View: `wind_down()` -> 17 bytes:
+///   active u8 | cutoff_nonce u64 LE | cutoff_height u64 LE.
+/// active is 1 once the 2-of-3 wind-down vote has completed, else 0.
+/// cutoff_nonce is the vault's next lock nonce when wind-down was entered, so every lock
+/// with nonce < cutoff_nonce was made before wind-down. cutoff_height is the BBC block
+/// height of the vote that completed wind-down. Both are 0 while active is 0.
+pub fn wind_down(h: &mut impl Host) -> Result<()> {
     no_input_no_value(h)?;
-    h.set_return(&[u8::from(is_winding_down(h)?)]);
+    let mut out = [0u8; 17];
+    if is_winding_down(h)? {
+        out[0] = 1;
+        out[1..9].copy_from_slice(&get_u64(h, b"wdnonce")?.to_le_bytes());
+        out[9..17].copy_from_slice(&get_u64(h, b"wdheight")?.to_le_bytes());
+    }
+    h.set_return(&out);
     Ok(())
 }
 
@@ -339,8 +359,8 @@ bbc_contract_env::export!(
     pause,
     unpause,
     paused,
+    enter_wind_down,
     wind_down,
-    winding_down,
     daily_remaining,
     day_index,
     released

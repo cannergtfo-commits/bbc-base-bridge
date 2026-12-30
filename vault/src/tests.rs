@@ -366,32 +366,37 @@ fn views_report_paused_unlimited_daily_remaining_and_day_index() {
 }
 
 #[test]
-fn r6_wind_down_needs_two_operators_and_stops_only_locks() {
+fn r6_enter_wind_down_needs_two_operators_and_stops_only_locks() {
     let mut h = host();
-    assert_eq!(view(&mut h, winding_down, &[], 0).unwrap(), vec![0]);
+    assert_eq!(view(&mut h, wind_down, &[], 0).unwrap(), vec![0; 17]);
     // Strangers cannot vote.
-    assert_eq!(h.run(STRANGER, &[], wind_down), Err(Error::Unauthorized));
-    h.run(OP1, &[], wind_down).unwrap();
+    assert_eq!(
+        h.run(STRANGER, &[], enter_wind_down),
+        Err(Error::Unauthorized)
+    );
+    h.run(OP1, &[], enter_wind_down).unwrap();
     // One vote is not enough, and the same operator cannot vote twice.
-    assert_eq!(h.run(OP1, &[], wind_down), Err(Error::AlreadyExists));
-    assert_eq!(view(&mut h, winding_down, &[], 0).unwrap(), vec![0]);
+    assert_eq!(h.run(OP1, &[], enter_wind_down), Err(Error::AlreadyExists));
+    assert_eq!(view(&mut h, wind_down, &[], 0).unwrap(), vec![0; 17]);
     do_lock(&mut h, USER, ONE_BBC).unwrap();
     let (_, data) = h.events.last().unwrap().clone();
     assert_eq!(data[60..], ONE_BBC.to_le_bytes());
 
-    h.run(OP3, &[], wind_down).unwrap();
-    assert_eq!(view(&mut h, winding_down, &[], 0).unwrap(), vec![1]);
-    assert!(
-        h.events
-            .iter()
-            .any(|(t, d)| *t == WOUND_DOWN && d.is_empty())
-    );
+    h.run(OP3, &[], enter_wind_down).unwrap();
+    assert_eq!(view(&mut h, wind_down, &[], 0).unwrap()[0], 1);
+    // Event: cutoff nonce u64 LE (1, after one lock) | cutoff height u64 LE (10,000).
+    let mut ev = 1u64.to_le_bytes().to_vec();
+    ev.extend_from_slice(&10_000u64.to_le_bytes());
+    assert!(h.events.iter().any(|(t, d)| *t == WOUND_DOWN && *d == ev));
+    let mut expect = vec![1u8];
+    expect.extend_from_slice(&ev);
+    assert_eq!(view(&mut h, wind_down, &[], 0).unwrap(), expect);
     // New locks are refused; releases still work, including large ones.
     assert_eq!(do_lock(&mut h, USER, ONE_BBC), Err(Error::InvalidState));
     released(&mut h, 1, 2_000 * ONE_BBC).unwrap();
     assert_eq!(h.transfers, vec![(RECIP, 2_000 * ONE_BBC)]);
     // One-way: further wind-down votes are refused and it stays on.
-    assert_eq!(h.run(OP2, &[], wind_down), Err(Error::InvalidState));
+    assert_eq!(h.run(OP2, &[], enter_wind_down), Err(Error::InvalidState));
     // Pause and unpause still work and do not clear wind-down.
     h.run(OP1, &[], pause).unwrap();
     h.run(OP2, &[], pause).unwrap();
@@ -402,23 +407,70 @@ fn r6_wind_down_needs_two_operators_and_stops_only_locks() {
     h.run(OP2, &[], unpause).unwrap();
     h.run(OP3, &[], unpause).unwrap();
     released(&mut h, 2, ONE_BBC).unwrap();
-    assert_eq!(view(&mut h, winding_down, &[], 0).unwrap(), vec![1]);
+    assert_eq!(view(&mut h, wind_down, &[], 0).unwrap()[0], 1);
     assert_eq!(do_lock(&mut h, USER, ONE_BBC), Err(Error::InvalidState));
 }
 
 #[test]
-fn r6_wind_down_vote_event_and_input_checks() {
+fn r6_enter_wind_down_vote_event_and_input_checks() {
     let mut h = host();
-    h.run(OP2, &[], wind_down).unwrap();
+    h.run(OP2, &[], enter_wind_down).unwrap();
     let (t, data) = h.events.last().unwrap().clone();
     assert_eq!(t, VOTE);
     assert_eq!(data, vec![4, 1, 2]);
-    assert_eq!(h.run(OP1, &[1], wind_down), Err(Error::InvalidArgument));
-    h.value = 1;
-    assert_eq!(h.run(OP1, &[], wind_down), Err(Error::InvalidArgument));
-    h.value = 0;
     assert_eq!(
-        view(&mut h, winding_down, &[1], 0),
+        h.run(OP1, &[1], enter_wind_down),
         Err(Error::InvalidArgument)
     );
+    h.value = 1;
+    assert_eq!(
+        h.run(OP1, &[], enter_wind_down),
+        Err(Error::InvalidArgument)
+    );
+    h.value = 0;
+    assert_eq!(
+        view(&mut h, wind_down, &[1], 0),
+        Err(Error::InvalidArgument)
+    );
+}
+
+#[test]
+fn r6_wind_down_view_reports_cutoff_nonce_and_height() {
+    let mut h = host();
+    // Three locks before wind-down get nonces 0, 1 and 2.
+    for _ in 0..3 {
+        do_lock(&mut h, USER, ONE_BBC).unwrap();
+    }
+    h.run(OP1, &[], enter_wind_down).unwrap();
+    // The cutoff is fixed by the completing vote, not the first vote.
+    h.height = 12_345;
+    h.run(OP2, &[], enter_wind_down).unwrap();
+    let out = view(&mut h, wind_down, &[], 0).unwrap();
+    assert_eq!(out.len(), 17);
+    assert_eq!(out[0], 1);
+    assert_eq!(u64::from_le_bytes(out[1..9].try_into().unwrap()), 3);
+    assert_eq!(u64::from_le_bytes(out[9..17].try_into().unwrap()), 12_345);
+    // Locks with nonce 0, 1, 2 are pre-cutoff; nonce 3 was never issued.
+    // Later blocks do not change the recorded cutoff.
+    h.height = 20_000;
+    assert_eq!(view(&mut h, wind_down, &[], 0).unwrap(), out);
+    // Pause wins: while paused, releases are refused even in wind-down.
+    h.run(OP1, &[], pause).unwrap();
+    h.run(OP2, &[], pause).unwrap();
+    assert_eq!(
+        release_as(&mut h, OP1, &proposal(7, RECIP, ONE_BBC)),
+        Err(Error::InvalidState)
+    );
+    assert_eq!(do_lock(&mut h, USER, ONE_BBC), Err(Error::InvalidState));
+}
+
+#[test]
+fn r6_wind_down_with_no_locks_has_cutoff_nonce_zero() {
+    let mut h = host();
+    h.run(OP2, &[], enter_wind_down).unwrap();
+    h.run(OP3, &[], enter_wind_down).unwrap();
+    let out = view(&mut h, wind_down, &[], 0).unwrap();
+    assert_eq!(out[0], 1);
+    assert_eq!(u64::from_le_bytes(out[1..9].try_into().unwrap()), 0);
+    assert_eq!(u64::from_le_bytes(out[9..17].try_into().unwrap()), 10_000);
 }

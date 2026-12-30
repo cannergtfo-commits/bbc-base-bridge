@@ -14,16 +14,16 @@
       "bbc_chain_id": 3149922305,
       "bbc_genesis_id": "738bb68601a098ef8b43da612ea0ffd414ddccbb2d5372c822780c050f2991bd",
       "evm_chain_id": 84532,
-      "vault_sha256": "a758a4c8828447d407387807d1095c7d302c6b557f636ee3c4dbd14c50e25058",
-      "vault_code_hash": "40a8d341f4e725724c0e16b62852706f5e547bc47e5cfabed5b3e426e467c8d9"
+      "vault_sha256": "76acad29a45519e39c4791f2d9d6a0891ebed864ea3150b807c766b06588560b",
+      "vault_code_hash": "e98e78198de31b12b15faeb1d4d3b59623ba9c5084b71f0ef7566a2f1f389934"
     },
     {
       "name": "bbc-regtest-base-sepolia",
       "bbc_chain_id": 3149922307,
       "bbc_genesis_id": "f1bf1c872a1dab376f182713cbd709759e9328e381027442f30eb0de056a5104",
       "evm_chain_id": 84532,
-      "vault_sha256": "a758a4c8828447d407387807d1095c7d302c6b557f636ee3c4dbd14c50e25058",
-      "vault_code_hash": "40a8d341f4e725724c0e16b62852706f5e547bc47e5cfabed5b3e426e467c8d9",
+      "vault_sha256": "76acad29a45519e39c4791f2d9d6a0891ebed864ea3150b807c766b06588560b",
+      "vault_code_hash": "e98e78198de31b12b15faeb1d4d3b59623ba9c5084b71f0ef7566a2f1f389934",
       "note": "Placeholder: the default vault hash. Replace with the regtest vault actually deployed for the next rehearsal."
     },
     {

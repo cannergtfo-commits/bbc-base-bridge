@@ -199,7 +199,7 @@ or invalid signature exits 2. ERC-1271 contract burners are still checked manual
 ## Round 6 changes
 
 - The vault no longer enforces per-transaction or daily lock/release caps, by the user's decision. Pause is kept. `daily_remaining()` stays exported and always returns u128::MAX.
-- The vault has a one-way wind-down mode: `wind_down()` is a 2-of-3 operator vote that refuses new locks while releases keep working. The signer accepts `wind_down --yes`.
+- The vault has a one-way wind-down mode: `enter_wind_down()` is a 2-of-3 operator vote that refuses new locks while releases keep working. The signer accepts `enter_wind_down --yes`. The view `wind_down()` returns the cutoff; see `docs/WIND-DOWN.md`.
 - The relayer no longer holds burns above 100 BBC for manual review. It holds an amount only if it is not a positive integer within u128.
 - The signer requires `EXPECTED_OPERATOR_ADDRESS` and refuses to sign unless the decrypted keystore matches it (R5-6). Template: `scripts/templates/release-wrapper.sh.template`.
 - `scripts/check-vault-operators.mjs` checks `VAULT_OPERATORS` against the pinned vault wasm and the deployment record (R5-7).

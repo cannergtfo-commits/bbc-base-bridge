@@ -313,8 +313,8 @@ fn parse_call(arg: &str) -> Result<Call, &'static str> {
             args: vec![],
         }),
         // Round 6: one-way wind-down vote (stops new locks, releases keep working).
-        "wind_down" => Ok(Call {
-            entry: "wind_down",
+        "enter_wind_down" => Ok(Call {
+            entry: "enter_wind_down",
             args: vec![],
         }),
         payload => {
@@ -813,7 +813,7 @@ fn check_tx(
 /// like pause/unpause, needs `--yes`. The plain `<payload>` form stays available to the
 /// relayer. Returns (call, manual).
 fn parse_args(argv: &[String]) -> Result<(Call, bool), (i32, String)> {
-    let usage = "usage: bbc-bridge-signer <release-payload-hex> | --manual <release-payload-hex> --yes | pause --yes | unpause --yes | wind_down --yes";
+    let usage = "usage: bbc-bridge-signer <release-payload-hex> | --manual <release-payload-hex> --yes | pause --yes | unpause --yes | enter_wind_down --yes";
     let bad = || (2, usage.to_string());
     let mut yes = false;
     let mut manual = false;
