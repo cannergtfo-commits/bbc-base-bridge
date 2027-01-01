@@ -516,7 +516,12 @@ const signerCalls = () => Number(fsSync.readFileSync(counterFile, 'utf8'));
 // RELEASE_CMD gets the payload as argv; wrap node with the script via a shell-free shim.
 import { writeFileSync, chmodSync } from 'node:fs';
 const shim = '/tmp/bbc-relayer-fake-signer-' + process.pid + '.sh';
-writeFileSync(shim, '#!/bin/sh\nexec ' + process.execPath + ' /tmp/cw-fake/signer.mjs "$@"\n');
+import { fileURLToPath } from 'node:url';
+// Run the committed fake-signer fixture directly, so the H-1 release state-machine
+// tests are self-contained on a fresh clone.
+const fakeSignerPath = fileURLToPath(new URL('./fixtures/fake-signer.mjs', import.meta.url));
+const quotedFakeSignerPath = "'" + fakeSignerPath.replace(/'/g, "'\\''") + "'";
+writeFileSync(shim, '#!/bin/sh\nexec ' + process.execPath + ' ' + quotedFakeSignerPath + ' "$@"\n');
 chmodSync(shim, 0o755);
 
 test('H-1: dry run (exit 10) never marks a release done', async () => {
