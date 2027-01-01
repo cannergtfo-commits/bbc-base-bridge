@@ -2,6 +2,7 @@
 # Release/pause wrapper template for one operator. Paths and public values only, no secrets.
 # Fill every <...> placeholder. The relayer runs this as RELEASE_CMD with the payload as argv.
 # Manual use: release-opN.sh pause --yes | unpause --yes | enter_wind_down --yes | cancel_wind_down_vote --yes | --manual <payload> --yes
+# Add --dry-run anywhere to simulate without sending.
 set -uo pipefail
 umask 077
 
@@ -27,10 +28,21 @@ export BBC_GENESIS_ID="<pinned genesis id>"
 export BBC_NETWORK="<mainnet | regtest>"
 export BBC_RPC="<this operator's own BBC RPC>"
 export VAULT="<deployed vault bech32m>"
-export DRY_RUN=0
+# A --dry-run option is handled by this wrapper and is not passed to the signer.
+# Successful dry run: exit 10. Without --dry-run the wrapper performs the real operation.
+dry_run=0
+signer_args=()
+for arg in "$@"; do
+  if [[ "$arg" == "--dry-run" ]]; then
+    dry_run=1
+  else
+    signer_args+=("$arg")
+  fi
+done
+export DRY_RUN="$dry_run"
 
-echo "=== $(date '+%F %T %Z') signer start sha256=$actual payload=$1" >> "$LOG"
-"$SIGNER" "$@" > >(tee -a "$LOG") 2> >(tee -a "$LOG" >&2)
+echo "=== $(date '+%F %T %Z') signer start sha256=$actual payload=${signer_args[0]:-} dry_run=$dry_run" >> "$LOG"
+"$SIGNER" "${signer_args[@]}" > >(tee -a "$LOG") 2> >(tee -a "$LOG" >&2)
 rc=$?
 wait
 echo "=== $(date '+%F %T %Z') signer exit $rc" >> "$LOG"

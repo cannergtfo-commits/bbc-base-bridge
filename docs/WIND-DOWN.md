@@ -36,6 +36,8 @@ has neither `cancel_wind_down_vote()` nor `wind_down_vote()`.
   expiry height u64 LE. It returns 17 zero bytes when no pending vote is active.
   The existing `wind_down()` encoding is unchanged.
 
+An isolated regtest rehearsal of this vault verified expiry after 2,880 blocks, cancellation by the voter, and rejection of duplicate votes and replayed transactions. Another operator cannot cancel the voter's pending vote. After expiry or cancellation, the next vote is only a new first vote; two fresh votes from distinct operators are required to complete wind-down.
+
 ## Monitoring pending votes
 
 Poll `wind_down_vote()` and watch `VaultVote` events with kind 4. Alert on every first
