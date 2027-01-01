@@ -9,6 +9,15 @@ export function pinnedVaultCodeHash(bbcChainId, genesis, evmChainId, file = new 
   const rows = (pins.networks || []).filter(
     (n) => Number(n.bbc_chain_id) === Number(bbcChainId) && Number(n.evm_chain_id) === Number(evmChainId),
   );
+  // Separate regtest chains share a chain id but have different genesis ids.
+  // Only regtest may select among multiple entries by genesis; duplicates still fail.
+  if (rows.length > 1 && Number(bbcChainId) === 3149922307) {
+    const matching = rows.filter((n) => strip(n.bbc_genesis_id) === strip(genesis));
+    if (matching.length === 0) {
+      throw new Error('pinned genesis for regtest does not match BBC_GENESIS_ID');
+    }
+    rows.splice(0, rows.length, ...matching);
+  }
   if (rows.length !== 1) {
     throw new Error('scripts/expected/vault-pins.json has no single entry for BBC chain ' + bbcChainId + ' and Base chain ' + evmChainId);
   }

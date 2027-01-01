@@ -34,6 +34,15 @@
       "evm_chain_id": 84532,
       "vault_sha256": "PENDING",
       "vault_code_hash": "PENDING"
+    },
+    {
+      "name": "bbc-regtest-round6-r7-rehearsal",
+      "bbc_chain_id": 3149922307,
+      "bbc_genesis_id": "2327257e3b0ba34b97b987adc24ff9673ec6edf43a68abbb432413d66739e51e",
+      "evm_chain_id": 84532,
+      "vault_sha256": "a7fbd79b90f2c0deda28cb814b24e2a74cc27f0514cc853c5ab07437308f93eb",
+      "vault_code_hash": "5b7cd4511f24b1d678a24da67888842bbd055307c3d20698cf9754ecc671f304",
+      "note": "REGTEST ONLY, round 6 rehearsal: d0a8c53 source with fresh throwaway operators. Vaults B (rbbc1qqzh2jdzacmermydps0tv04tuue4e7nxmrsqkd79qxtwtf00sccav60l3vp) and C (rbbc1qp52aeqzqfwevh8pd4lyrup5zzsjzy0hrrll7dxp3hym7wukxec3ymvt50v); vault A used the same code for expiry tests. Default placeholder build code hash a9381335594d475e06ff724352879fc20337632336a40ab6b8e53ce5cb028260."
     }
   ]
 }
