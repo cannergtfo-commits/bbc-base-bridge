@@ -1,0 +1,39 @@
+{
+  "comment": "INT2-2: the single reviewed source of the vault code hash for the solvency and manual-review helpers. One entry per (BBC chain id, Base chain id). Fill a PENDING hash only after two matching builds of the final vault are reviewed. scripts/expected/vault.txt stays the reproducible-build pin for the default vault.",
+  "networks": [
+    {
+      "name": "bbc-mainnet-base-mainnet",
+      "bbc_chain_id": 3149922305,
+      "bbc_genesis_id": "738bb68601a098ef8b43da612ea0ffd414ddccbb2d5372c822780c050f2991bd",
+      "evm_chain_id": 8453,
+      "vault_sha256": "PENDING",
+      "vault_code_hash": "PENDING"
+    },
+    {
+      "name": "bbc-mainnet-base-sepolia-default-vault",
+      "bbc_chain_id": 3149922305,
+      "bbc_genesis_id": "738bb68601a098ef8b43da612ea0ffd414ddccbb2d5372c822780c050f2991bd",
+      "evm_chain_id": 84532,
+      "vault_sha256": "7d9dd6d0180887f6540638e27679d59d972e9ef5602f88e1ac8cb4706d60d2bd",
+      "vault_code_hash": "a9381335594d475e06ff724352879fc20337632336a40ab6b8e53ce5cb028260",
+      "note": "Default vault with expiring wind-down votes; pending security review."
+    },
+    {
+      "name": "bbc-regtest-base-sepolia",
+      "bbc_chain_id": 3149922307,
+      "bbc_genesis_id": "f1bf1c872a1dab376f182713cbd709759e9328e381027442f30eb0de056a5104",
+      "evm_chain_id": 84532,
+      "vault_sha256": "8fe071f18a7cfa3a2ef42c6a55700cbb3d0fb05837ccac66f75e0dce8bdb91ba",
+      "vault_code_hash": "089f818c29fcd2adf17e6952547cedae5fead7df1f121bc912d5060871db32cf",
+      "note": "Deployed r6 regtest vault rbbc1qpusj0dqc3kxhj29jl994myft5j6thfh8wxlv6phs256uyfpy8zfvjr3307 at height 1783."
+    },
+    {
+      "name": "bbc-testnet-base-sepolia",
+      "bbc_chain_id": 3149922306,
+      "bbc_genesis_id": "PENDING",
+      "evm_chain_id": 84532,
+      "vault_sha256": "PENDING",
+      "vault_code_hash": "PENDING"
+    }
+  ]
+}

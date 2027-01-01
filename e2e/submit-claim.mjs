@@ -100,8 +100,9 @@ console.log(JSON.stringify({
 
 if (!broadcast) { console.log('dry run; pass --broadcast to submit'); process.exit(0); }
 
-const ks = process.env.DEPLOYER_KEYSTORE || '/home/<USER>/.bbc-bridge-sepolia/deployer.json';
-const { json: keystoreJson, password: pw } = readE2eKeystore(ks, process.env.DEPLOYER_PASSWORD_FILE || '/home/<USER>/.bbc-bridge-sepolia/deployer.pass');
+if (!process.env.DEPLOYER_KEYSTORE || !process.env.DEPLOYER_PASSWORD_FILE) throw new Error('DEPLOYER_KEYSTORE and DEPLOYER_PASSWORD_FILE are required');
+const ks = process.env.DEPLOYER_KEYSTORE;
+const { json: keystoreJson, password: pw } = readE2eKeystore(ks, process.env.DEPLOYER_PASSWORD_FILE);
 const provider = new JsonRpcProvider(rpc, 84532);
 if ((await provider.getNetwork()).chainId !== 84532n) throw new Error('RPC is not Base Sepolia');
 const wallet = (await Wallet.fromEncryptedJson(keystoreJson, pw)).connect(provider);

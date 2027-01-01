@@ -1,7 +1,7 @@
 # Status (2026-12-28, PT)
 
 **Beta · AI security-reviewed, not yet independently audited.** Not deployed anywhere. No testnet or
-mainnet deploys, no hosting, no funds. Private repo.
+mainnet deploys, no hosting, no funds.
 
 ## Done in the first hardening round
 
@@ -27,9 +27,9 @@ mainnet deploys, no hosting, no funds. Private repo.
 - Pause / unpause by 2-of-3 operator vote. Votes are keyed by kind and an epoch that increases on
   every pause or unpause, so votes from an earlier cycle never carry over. While paused, `lock` and
   `release` are refused (pending release votes are kept and can finish after unpause).
-- Per-tx release cap 100 BBC (`MAX_RELEASE`, equals token `MAX_BURN` and `MAX_CLAIM`).
-- Daily release cap 1,000 BBC (`DAILY_RELEASE_LIMIT`, equals token `DAILY_MINT_LIMIT`). A day is
-  `block_height / 2,880` (24 h of 30 s blocks), so it does not depend on miner timestamps.
+- Wind-down starts off. The guardian or timelock enters it with enterWindDown(cutoffNonce). Wind-down is one-way; there is no exit. Only the timelock can raise the cutoff, using the helper to ensure it never exceeds the vault cutoff. Earlier locks remain claimable, and burns bypass the emergency burn limit unless the token is paused.
+- The original unified vault matched the reviewed r6 vault at 2347942. This unified branch now includes unreviewed wind-down vote expiry and cancellation from 55600c5; the deployed regtest e2e vault remains the reviewed r6 build.
+- No per-transaction or daily caps. Amounts must be non-zero. Base token emergency rate limits are off by default; the guardian can enable or tighten them, and only the timelock can loosen or disable them.
 - Kept: one release per burn id, release votes keyed by the hash of the whole 80-byte proposal,
   value rejected on release.
 - Added: a repeated vote by the same operator is rejected; placeholder or duplicate compiled-in
@@ -52,11 +52,11 @@ mainnet deploys, no hosting, no funds. Private repo.
 
 ### EVM (`evm/`)
 - Foundry project (solc 0.8.30, OpenZeppelin 5.7.0 vendored in `evm/lib`).
-- Added a per-claim cap `MAX_CLAIM` = 100 BBC and a non-zero recipient check on `claim`.
+- There are no per-claim, per-burn or daily caps on `WrappedBBC`. Claims require a non-zero recipient address.
 - Target documented as Base Sepolia (84532), later Base mainnet (8453).
 - Tests: 12 passing (sorted signatures, unsorted, duplicate signer, non-operator, too few,
-  replay, recipient/amount binding, wrong chain id, daily limit, guardian pause, burn caps,
-  claim cap).
+  replay, recipient/amount binding, wrong chain id, emergency limits, guardian pause,
+  wind-down).
 
 ## Known gaps
 See `docs/ROADMAP.md`.
@@ -99,23 +99,24 @@ Commits:
 | CW-6 decrypted seed zeroization | Confirmed and hardened (round 2) | `decrypt_seed` returns `SecretSeed`, which implements `ZeroizeOnDrop`. The signer also wipes it explicitly after deriving the key pair (`signer/src/main.rs:293`). |
 | UI: txids and state in `/status` | Added | Each release has `state` (`pending`, `sent`, `confirmed`, `failed_retryable`, `final_already_released`, plus `manual_review`), `releaseTxids`, `receiptStatus`; `/status` adds `releaseStateCounts` and `recentLocks` (lock txid + event index). Legacy `submitted` is true only when done. |
 
-Vault wasm re-pinned in round 2: sha256 `b1dd92260e10ac6ddd3f230f4e396f84d1b28ae539bf74a0cd15ca9031f0fc2b`, code hash `0d024096634235e5d6d3e88ff7f6fdbbb7481c5c80104ee98ae936d5d472d220`, 13,777 bytes (`scripts/expected/vault.txt`).
+Vault wasm re-pinned for the current round 7 vault: sha256 `7d9dd6d0180887f6540638e27679d59d972e9ef5602f88e1ac8cb4706d60d2bd`, code hash `a9381335594d475e06ff724352879fc20337632336a40ab6b8e53ce5cb028260`, 16,103 bytes (`scripts/expected/vault.txt`).
 Placeholder operators still compiled in, so these hashes change once real operators are set.
 
-### Daily caps are asymmetric
-The BBC vault limits **releases** (BBC paid out for burns on Base): 100 BBC per release and
-1,000 BBC per day (`block_height / 2,880`). The Base token limits **claims** (wBBC minted for
-locks on BBC): 100 wBBC per claim and 1,000 wBBC per UTC day. Locks on BBC and burns on Base
-have no daily cap of their own, so burns beyond 1,000 BBC in a day queue on the BBC side until
-the next vault day, and locks beyond 1,000 BBC in a day queue until the next UTC day on Base.
-The vault day (block height) and the token day (UTC timestamp) do not reset at the same moment.
-Fixed windows also allow up to 2x the daily cap across a day boundary (L-2).
+### No default amount caps
+Neither the BBC vault nor the Base token has default per-transaction or daily amount caps.
+Burns on Base must fit in uint128 because the BBC vault encodes release amounts as uint128.
+The Base token has emergency rate limits, off by default. The guardian can enable or tighten
+them; only the timelock can loosen or disable them. During wind-down, burns bypass the
+emergency burn limit. See [the wind-down runbook](WIND-DOWN-RUNBOOK.md).
+Amounts must be non-zero. The Vault day index remains available through `day_index()` for
+compatibility. Pause still stops locks and releases. The temporary bridge accepts the risk that
+two compromised operator keys can drain the vault.
 
 ### Signer exit codes (for `RELEASE_CMD`)
 0 confirmed (or confirmed already released) · 2 bad input/config · 3 simulation refused ·
 4 RPC failure · 5 pending (track the printed txid) · 6 included but failed (retryable) ·
 10 dry run, nothing sent · 11 pause/unpause or `--manual` release without `--yes`.
-Stdout lines: `txid <hex>`, `valid_until <height>`, `release_status <status>`.
+Stdout lines: `txid <hex>` and `valid_until <height>` (printed only immediately before a broadcast is attempted), `broadcast none` (unsent pending result), `release_status <status>`.
 
 ## BBC-side review fixes, round 2
 
@@ -167,15 +168,15 @@ merged with `cw/bbc-side-r1` @ `3c1b63e`. Local only; nothing pushed or deployed
   120-confirmation floor. Base-side staged claim signing (BR1-5) merged cleanly and is kept.
 - Releases: the BBC-side release state machine (`pending`, `sent`, `confirmed`,
   `failed_retryable`, `final_already_released`, `manual_review`) replaces the Base-side
-  fire-and-forget `submit()`. The Base-side `ENABLE_RELEASE_CMD` gate is not carried over: it
-  existed only until the H-1 fix, and releases now run only when `RELEASE_CMD` is set. Leave
+  fire-and-forget `submit()`. Round 6 restored the `ENABLE_RELEASE_CMD` gate (INT2-1): releases run only when
+  `RELEASE_CMD` is set and `ENABLE_RELEASE_CMD=1`. Leave
   `RELEASE_CMD` unset until the e2e reaches the release step.
 - Tests: both suites are kept.
 
 ### BR2-6: out-of-range burns go to manual review
 The Base-side L-6 check silently skipped burns with amount 0, amount over 100 BBC, or a
 non-integer amount before the BBC-side check could record them. That skip is removed
-(`relayer/relayer.mjs`, `pollBurns`). Such burns, burns to the vault, to zero, or with a bad
+(`relayer/relayer.mjs`, `pollBurns`). Only amounts that are not positive integers within uint128 remain out of range. Such burns, burns to the vault, to zero, or with a bad
 recipient are stored as `manual_review` with `payload: null`, counted in `/status`
 `manualReview`, and alerted every loop. Tests: `relayer/relayer.test.mjs` (H-3/L-6 and BR2-6/L-6).
 
@@ -195,3 +196,17 @@ the previous code.
 recipient differs from the burned `bbcTo`. It rebuilds the EIP-191 message from
 `docs/MANUAL-REVIEW.md` section 2 and verifies it against the `Burned` event's `from`. A missing
 or invalid signature exits 2. ERC-1271 contract burners are still checked manually.
+
+## Round 6 changes
+
+- The vault no longer enforces per-transaction or daily lock/release caps, by the user's decision. Pause is kept. `daily_remaining()` stays exported and always returns u128::MAX.
+- The vault has a one-way wind-down mode: `enter_wind_down()` is a 2-of-3 operator vote that refuses new locks while releases keep working. The signer accepts `enter_wind_down --yes`. The view `wind_down()` returns the cutoff; see `docs/WIND-DOWN.md`.
+- The relayer no longer holds burns above 100 BBC for manual review. It holds an amount only if it is not a positive integer within u128.
+- The signer requires `EXPECTED_OPERATOR_ADDRESS` and refuses to sign unless the decrypted keystore matches it (R5-6). Template: `scripts/templates/release-wrapper.sh.template`.
+- `scripts/check-vault-operators.mjs` checks `VAULT_OPERATORS` against the pinned vault wasm and the deployment record (R5-7).
+- Releases require both `RELEASE_CMD` and `ENABLE_RELEASE_CMD=1` (INT2-1).
+- Plaintext `OPERATOR_KEY` is refused on every chain (BR1-4).
+- Solvency and manual-review helpers read the vault code hash from `scripts/expected/vault-pins.json` (INT2-2).
+
+### Wind-down vote expiry follow-up
+Default vault: sha256 7d9dd6d0180887f6540638e27679d59d972e9ef5602f88e1ac8cb4706d60d2bd, code hash a9381335594d475e06ff724352879fc20337632336a40ab6b8e53ce5cb028260, 16103 bytes. Not yet security-reviewed. The joint regtest e2e remains on code hash 089f818c29fcd2adf17e6952547cedae5fead7df1f121bc912d5060871db32cf.

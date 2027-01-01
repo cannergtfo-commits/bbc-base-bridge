@@ -134,7 +134,20 @@ test('CW-4: checks the vault bech32m prefix against the BBC chain', async () => 
     const g = '22'.repeat(32);
     fixture.info = { chain_id: id, genesis_id: g, best_height: 5 };
     const r = await run({ BBC_CHAIN_ID: String(id), BBC_GENESIS_ID: g, VAULT: encodeBbcAddress(hrp, HEX) });
-    assert.equal(r.code, 0, r.stderr);
+    if (id === 3149922307) {
+      // INT2-2: the pins file pins the regtest genesis, so a different genesis is refused.
+      expectError(r, /genesis/);
+      const rg = 'f1bf1c872a1dab376f182713cbd709759e9328e381027442f30eb0de056a5104';
+      fixture.info = { chain_id: id, genesis_id: rg, best_height: 5 };
+      // The regtest pin is the deployed e2e vault, not the default vault build.
+      expectError(await run({ BBC_CHAIN_ID: String(id), BBC_GENESIS_ID: rg, VAULT: encodeBbcAddress(hrp, HEX) }), /code_hash mismatch/);
+      fixture.account.code_hash = '089f818c29fcd2adf17e6952547cedae5fead7df1f121bc912d5060871db32cf';
+      const ok = await run({ BBC_CHAIN_ID: String(id), BBC_GENESIS_ID: rg, VAULT: encodeBbcAddress(hrp, HEX) });
+      assert.equal(ok.code, 0, ok.stderr);
+    } else {
+      // Testnet has no reviewed pin yet, so the helper fails closed.
+      expectError(r, /not pinned yet|no single entry/);
+    }
     expectError(await run({ BBC_CHAIN_ID: String(id), BBC_GENESIS_ID: g }), /VAULT prefix bbc/);
   }
   reset();
@@ -150,4 +163,10 @@ test('CW-4: refuses a vault whose code hash differs from the pinned build', asyn
   delete fixture.account.code_hash;
   expectError(await run(), /code_hash mismatch/);
   assert.equal(calls.some((c) => c.method === 'eth_call'), false);
+});
+
+test('INT2-2: mainnet pins are selected by BBC 3149922305 and Base 8453, and PENDING fails closed', async () => {
+  reset();
+  fixture.evmChain = '0x2105';
+  expectError(await run({ EVM_CHAIN_ID: '8453' }), /not pinned yet/);
 });

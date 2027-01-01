@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Release/pause wrapper template for one operator. Paths and public values only, no secrets.
+# Fill every <...> placeholder. The relayer runs this as RELEASE_CMD with the payload as argv.
+# Manual use: release-opN.sh pause --yes | unpause --yes | enter_wind_down --yes | cancel_wind_down_vote --yes | --manual <payload> --yes
+set -uo pipefail
+umask 077
+
+SIGNER="<absolute path to the reviewed bbc-bridge-signer binary>"
+# Pin the sha256 of the reviewed signer build (two matching builds).
+EXPECTED_SHA256="<signer sha256>"
+LOG="<absolute path to this operator's signer log>"
+
+actual=$(sha256sum "$SIGNER" 2>/dev/null | cut -d' ' -f1)
+if [[ "$actual" != "$EXPECTED_SHA256" ]]; then
+  echo "=== $(date '+%F %T %Z') REFUSED: signer sha256 mismatch (got ${actual:-unreadable})" >> "$LOG"
+  echo "release wrapper: signer sha256 mismatch; not running signer" >&2
+  exit 2
+fi
+
+export KEYSTORE_FILE="<absolute path to this operator's encrypted BBC keystore>"
+export KEYSTORE_PASSWORD_FILE="<absolute path to its password file>"
+# R5-6: the signer derives its address from the decrypted keystore and refuses to sign
+# unless it equals this address. Set it to this operator's OPERATOR_BBC_ADDRESS.
+export EXPECTED_OPERATOR_ADDRESS="<this operator's OPERATOR_BBC_ADDRESS>"
+export BBC_CHAIN_ID="<3149922305 mainnet | 3149922307 regtest>"
+export BBC_GENESIS_ID="<pinned genesis id>"
+export BBC_NETWORK="<mainnet | regtest>"
+export BBC_RPC="<this operator's own BBC RPC>"
+export VAULT="<deployed vault bech32m>"
+export DRY_RUN=0
+
+echo "=== $(date '+%F %T %Z') signer start sha256=$actual payload=$1" >> "$LOG"
+"$SIGNER" "$@" > >(tee -a "$LOG") 2> >(tee -a "$LOG" >&2)
+rc=$?
+wait
+echo "=== $(date '+%F %T %Z') signer exit $rc" >> "$LOG"
+exit $rc

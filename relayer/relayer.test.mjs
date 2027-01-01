@@ -8,16 +8,21 @@ import { encodeBbcAddress, decodeBbcAddress } from './bech32m.mjs';
 
 const VAULT_HEX = '0x' + 'ab'.repeat(32);
 const VAULT = encodeBbcAddress('bbc', VAULT_HEX);
+const testOperators = (hrp) => ['a1', 'b2', 'c3'].map((b) => encodeBbcAddress(hrp, b.repeat(32)));
+process.env.OPERATOR_INDEX = '0';
+process.env.VAULT_OPERATORS = testOperators('bbc').join(',');
+process.env.OPERATOR_BBC_ADDRESS = testOperators('bbc')[0];
 
 process.env.BBC_RPC = 'http://bbc.invalid/rpc';
 process.env.BBC_CHAIN_ID = '3149922305';
 process.env.BBC_GENESIS_ID = '0x' + '9e'.repeat(32);
-process.env.ALLOW_PLAINTEXT_OPERATOR_KEY = '1'; // local tests only
 process.env.VAULT = VAULT.toUpperCase().replace('BBC1', 'bbc1'); // uppercase body is normalised
 process.env.VAULT_HEX = VAULT_HEX;
 process.env.TOKEN = '0x' + '11'.repeat(20);
 process.env.EVM_CHAIN_ID = '84532';
-process.env.OPERATOR_KEY = '0x' + '01'.repeat(32); // throwaway test key
+const { testKeystore } = await import('./test-keystore.mjs');
+Object.assign(process.env, testKeystore()); // BR1-4: encrypted keystore only
+process.env.ENABLE_RELEASE_CMD = '1';
 process.env.START_HEIGHT = '100';
 process.env.EVM_RPC = 'http://evm.invalid';
 process.env.EVM_START_BLOCK = '0';
@@ -67,6 +72,8 @@ const defaultFetch = async (_url, init) => {
     };
   } else if (method === 'bbc_getLogs') {
     result = pages.shift();
+  } else if (method === 'bbc_call' && params.entry === 'wind_down') {
+    result = { ok: true, output: '00'.repeat(17), error: null };
   } else throw new Error('unexpected ' + method);
   const text = JSON.stringify({ jsonrpc: '2.0', id: 1, result });
   return { ok: true, status: 200, headers: { get: () => null }, text: async () => text, json: async () => JSON.parse(text) };
@@ -424,27 +431,32 @@ function fakeEvmWith(logs) {
   };
 }
 
-test('H-3/L-6: burns to the vault, to zero, or with an out-of-range amount are held for manual handling', async () => {
+test('H-3/L-6: burns to the vault, to zero, or with a zero amount are held for manual handling', async () => {
   reset();
   state.evmNext = 100;
   await pollBurns(fakeEvmWith([
     burnLog(0, VAULT_HEX, 10n ** 18n),
     burnLog(1, '0x' + '00'.repeat(32), 10n ** 18n),
     burnLog(2, '0x' + 'cc'.repeat(32), 0n),
-    burnLog(3, '0x' + 'cc'.repeat(32), 101n * 10n ** 18n),
+    burnLog(3, '0x' + 'cc'.repeat(32), 1n << 128n),
     burnLog(4, '0x' + 'cc'.repeat(32), 100n * 10n ** 18n),
+    burnLog(5, '0x' + 'cc'.repeat(32), 101n * 10n ** 18n),
   ]));
   const byNonce = Object.fromEntries(Object.values(state.releases).map((r) => [r.burnNonce, r]));
   for (const n of ['0', '1']) {
     assert.equal(byNonce[n].state, 'manual_review', 'nonce ' + n);
     assert.equal(byNonce[n].payload, null);
   }
-  // BR2-6: out-of-range amounts are held for manual review, never silently skipped.
-  for (const n of ['2', '3']) {
-    assert.equal(byNonce[n].state, 'manual_review', 'nonce ' + n);
-    assert.equal(byNonce[n].payload, null);
-    assert.match(byNonce[n].manualReason, /amount out of range/);
-  }
+  // BR2-6: a zero amount is held for manual review, never silently skipped.
+  assert.equal(byNonce['2'].state, 'manual_review');
+  assert.equal(byNonce['2'].payload, null);
+  assert.match(byNonce['2'].manualReason, /amount is not a positive integer/);
+  // An amount outside u128 is held; 101 BBC is a normal release because caps were removed.
+  assert.equal(byNonce['3'].state, 'manual_review');
+  assert.equal(byNonce['3'].payload, null);
+  assert.match(byNonce['3'].manualReason, /amount is not a positive integer/);
+  assert.equal(byNonce['5'].state, 'pending');
+  assert.ok(byNonce['5'].payload);
   assert.match(byNonce['0'].manualReason, /vault/);
   assert.equal(byNonce['4'].state, 'pending');
   assert.ok(byNonce['4'].payload);
@@ -570,9 +582,10 @@ test('H-1: included-but-failed release is retryable unless the burn is confirmed
   assert.equal(r.submitted, true);
 });
 
-test('H-1: signer reporting already_released is final', async () => {
+test('H-1: signer reporting already_released is final only when the relayer confirms it', async () => {
   installChainStub();
   const r = oneRelease();
+  releasedBurns = new Set([r.burnId.toLowerCase()]);
   fakeSigner('already');
   process.env.RELEASE_CMD = shim;
   await submit();
@@ -625,10 +638,24 @@ test('BR1-2: poll fails closed when the node omits chain_id or genesis_id, or ge
   }
 });
 
-test('BR1-4: plaintext OPERATOR_KEY refused unless ALLOW_PLAINTEXT_OPERATOR_KEY=1', () => {
-  const r = startup({ ALLOW_PLAINTEXT_OPERATOR_KEY: undefined });
-  assert.equal(r.ok, false);
-  assert.match(r.err, /refusing plaintext OPERATOR_KEY/);
+test('BR1-4: plaintext OPERATOR_KEY is refused on every chain, even with the old allow flag', () => {
+  const key = '0x' + '01'.repeat(32);
+  for (const chain of [
+    {},
+    { BBC_CHAIN_ID: '3149922307', BBC_GENESIS_ID: 'ab'.repeat(32), VAULT: encodeBbcAddress('rbbc', VAULT_HEX),
+      VAULT_OPERATORS: testOperators('rbbc').join(','), OPERATOR_BBC_ADDRESS: testOperators('rbbc')[0] },
+  ]) {
+    for (const flag of [undefined, '1']) {
+      const r = startup({ ...chain, OPERATOR_KEY: key, ALLOW_PLAINTEXT_OPERATOR_KEY: flag });
+      assert.equal(r.ok, false, JSON.stringify(chain) + ' flag ' + flag);
+      assert.match(r.err, /refusing plaintext OPERATOR_KEY/);
+    }
+  }
+  // Keystore only, and no key at all, behave as before.
+  assert.equal(startup({}).ok, true);
+  const none = startup({ OPERATOR_KEYSTORE_FILE: undefined, OPERATOR_KEYSTORE_PASSWORD_FILE: undefined });
+  assert.equal(none.ok, false);
+  assert.match(none.err, /missing operator key/);
 });
 
 test('BR1-4 / M-3: keystore loads only with private permissions; Windows ACL parser', () => {
@@ -659,7 +686,11 @@ test('BR1-6: VAULT prefix must match BBC_CHAIN_ID', () => {
   assert.equal(r.ok, false);
   assert.match(r.err, /does not match BBC_CHAIN_ID/);
   const rbbc = encodeBbcAddress('rbbc', VAULT_HEX);
-  assert.equal(startup({ VAULT: rbbc, BBC_CHAIN_ID: '3149922307' }).ok, true);
+  assert.equal(startup({
+    VAULT: rbbc, BBC_CHAIN_ID: '3149922307',
+    VAULT_OPERATORS: testOperators('rbbc').join(','),
+    OPERATOR_BBC_ADDRESS: testOperators('rbbc')[0],
+  }).ok, true);
 });
 
 test('BR1-5: a malformed log mid-range leaves no earlier signatures in state.claims', async () => {
@@ -679,7 +710,7 @@ test('BR1-7: oversized RPC responses are rejected (declared and streamed)', asyn
   assert.deepEqual(await readJsonBounded({ headers: { get: () => null }, body: ok }, 50), { a: 1 });
 });
 
-test('BR2-6/L-6: pollBurns holds Burned logs with zero or > 100 BBC amounts for manual_review', async () => {
+test('BR2-6/L-6: pollBurns holds zero or malformed amounts for manual_review, not large ones', async () => {
   reset();
   state.evmNext = 10;
   const mk = (nonce, amount) => ({
@@ -689,15 +720,24 @@ test('BR2-6/L-6: pollBurns holds Burned logs with zero or > 100 BBC amounts for 
   const fakeEvm = {
     getChainId: async () => 84532,
     getBlock: async () => ({ number: 20n }),
-    getContractEvents: async () => [mk(0, 0n), mk(1, 100n * 10n ** 18n + 1n), mk(2, 10n ** 18n), mk(3, 'bad')],
+    getContractEvents: async () => [mk(0, 0n), mk(1, 1n << 128n), mk(2, 10n ** 18n), mk(3, 'bad'), mk(4, 100n * 10n ** 18n + 1n)],
   };
   await pollBurns(fakeEvm);
   const byNonce = Object.fromEntries(Object.values(state.releases).map((r) => [r.burnNonce, r]));
-  for (const n of ['0', '1', '3']) {
+  for (const n of ['0', '3']) {
     assert.equal(byNonce[n]?.state, 'manual_review', 'nonce ' + n);
     assert.equal(byNonce[n].payload, null);
   }
-  assert.equal(byNonce['2'].state, 'pending');
+  // Round 6: an amount above the old 100 BBC cap is released normally.
+  assert.equal(byNonce['1'].state, 'manual_review');
+  assert.equal(byNonce['1'].payload, null);
+  for (const n of ['2', '4']) assert.equal(byNonce[n].state, 'pending', 'nonce ' + n);
+  // An amount that does not fit the vault u128 field cannot be encoded and is held.
+  state.evmNext = 10;
+  await pollBurns({ ...fakeEvm, getContractEvents: async () => [mk(5, 1n << 128n)] });
+  const big = Object.values(state.releases).find((r) => r.burnNonce === '5');
+  assert.equal(big.state, 'manual_review');
+  assert.equal(big.payload, null);
 });
 
 async function threeSignerFixture() {
@@ -778,4 +818,39 @@ test('BR1-9: receipt lookup RPC error is unknown (no replacement); intent persis
   assert.equal(replaced.status, 'replaced');
   assert.equal(replaced.nonce, 3);
   assert.equal(persisted[0].status, 'sending');
+});
+
+
+test('unified: relayer wind-down guard signs only claims below the cutoff and fails closed', async () => {
+  const active = Buffer.alloc(17);
+  active[0] = 1;
+  active.writeBigUInt64LE(2n, 1);
+  active.writeBigUInt64LE(101n, 9);
+  let output = active.toString('hex');
+  globalThis.fetch = async (url, init) => {
+    const { method, params } = JSON.parse(init.body);
+    if (method === 'bbc_call' && params.entry === 'wind_down') {
+      const body = { jsonrpc: '2.0', id: 1, result: { ok: true, output, error: null } };
+      const text = JSON.stringify(body);
+      return { ok: true, status: 200, headers: { get: () => null }, text: async () => text, json: async () => body };
+    }
+    return defaultFetch(url, init);
+  };
+  try {
+    reset();
+    pages = [{ items: [log(0), log(1), log(2), log(3)], next_cursor: null }];
+    await poll();
+    assert.deepEqual(Object.values(state.claims).map((c) => c.lockNonce).sort(), ['0', '1']);
+    for (const bad of ['00', '02' + '00'.repeat(16)]) {
+      reset();
+      output = bad;
+      pages = [{ items: [log(0)], next_cursor: null }];
+      await assert.rejects(poll(), /refusing claim/);
+      assert.equal(Object.keys(state.claims).length, 0);
+      assert.equal(state.next, 100);
+    }
+  } finally {
+    globalThis.fetch = defaultFetch;
+    reset();
+  }
 });

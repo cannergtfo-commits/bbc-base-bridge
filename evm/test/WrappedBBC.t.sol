@@ -343,26 +343,19 @@ contract WrappedBBCTest is Test {
         vm.expectRevert(WrappedBBC.InvalidAmount.selector);
         token.claim(txId, 0, 1, alice, 0, empty);
 
-        vm.expectRevert(WrappedBBC.InvalidAmount.selector);
-        token.claim(txId, 0, 1, alice, 100 ether + 1, empty);
+        _claim(txId, 0, 1, alice, 100 ether + 1, PK1, PK2);
+        assertEq(token.balanceOf(alice), 100 ether + 1);
     }
 
-    function test_dailyMintLimitAndNextDayReset() public {
+    function test_dailyMintIsUnlimitedWhileEmergencyLimitOff() public {
         for (uint256 i; i < 10; i++) {
             _claim(keccak256(abi.encode("day1", i)), 0, uint64(i), alice, 100 ether, PK1, PK2);
         }
-        assertEq(token.totalSupply(), 1_000 ether);
-
-        bytes32 overTx = keccak256("day1-over");
-        bytes32 digest = token.claimDigest(overTx, 0, 10, alice, 1);
-        bytes[] memory sigs = _signPairSorted(PK1, PK2, digest);
-        vm.expectRevert(WrappedBBC.DailyMintLimitExceeded.selector);
-        token.claim(overTx, 0, 10, alice, 1, sigs);
-
-        // Next UTC day resets budget
+        _claim(keccak256("day1-over"), 0, 10, alice, 5_000 ether, PK1, PK2);
+        assertEq(token.totalSupply(), 6_000 ether);
         vm.warp(vm.getBlockTimestamp() + 1 days);
-        _claim(overTx, 0, 10, alice, 100 ether, PK1, PK2);
-        assertEq(token.totalSupply(), 1_100 ether);
+        _claim(keccak256("day2"), 0, 11, alice, 5_000 ether, PK1, PK2);
+        assertEq(token.totalSupply(), 11_000 ether);
     }
 
     // -------------------------------------------------------------------------
@@ -401,9 +394,9 @@ contract WrappedBBCTest is Test {
         vm.expectRevert(WrappedBBC.InvalidAmount.selector);
         token.burnToBBC(BBC_RECIPIENT, 0);
 
-        vm.expectRevert(WrappedBBC.InvalidAmount.selector);
         token.burnToBBC(BBC_RECIPIENT, 100 ether + 1);
         vm.stopPrank();
+        assertEq(token.balanceOf(alice), 50 ether - 1);
     }
 
     // -------------------------------------------------------------------------

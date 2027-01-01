@@ -19,6 +19,7 @@ import {
 import { privateKeyToAccount } from 'viem/accounts';
 import { Wallet } from 'ethers';
 import { decodeBbcAddress } from './bech32m.mjs';
+import { decodeWindDownStatus } from './wind-down.mjs';
 import {
   WRAPPED_BBC_ABI,
   EIP712_TYPES,
@@ -32,14 +33,33 @@ const env = process.env;
 for (const k of ['BBC_RPC', 'BBC_CHAIN_ID', 'BBC_GENESIS_ID', 'VAULT', 'VAULT_HEX', 'TOKEN', 'EVM_CHAIN_ID', 'START_HEIGHT', 'EVM_RPC', 'EVM_START_BLOCK']) {
   if (!env[k]) throw new Error('missing env ' + k);
 }
-// BR1-4 / M-3: keystore only. A plaintext OPERATOR_KEY is refused unless the explicit
-// test-only flag ALLOW_PLAINTEXT_OPERATOR_KEY=1 is set.
+// BR1-4: the plaintext OPERATOR_KEY fallback is removed on every chain, including regtest.
+// ALLOW_PLAINTEXT_OPERATOR_KEY no longer has any effect. Use an encrypted V3 keystore.
 const keystoreConfigured = Boolean(env.OPERATOR_KEYSTORE_FILE && env.OPERATOR_KEYSTORE_PASSWORD_FILE);
-if (env.OPERATOR_KEY && env.ALLOW_PLAINTEXT_OPERATOR_KEY !== '1') {
-  throw new Error('refusing plaintext OPERATOR_KEY: use OPERATOR_KEYSTORE_FILE + OPERATOR_KEYSTORE_PASSWORD_FILE (ALLOW_PLAINTEXT_OPERATOR_KEY=1 is for local tests only)');
+if (env.OPERATOR_KEY) {
+  throw new Error('refusing plaintext OPERATOR_KEY: the plaintext fallback is removed; use OPERATOR_KEYSTORE_FILE + OPERATOR_KEYSTORE_PASSWORD_FILE');
 }
-if (!keystoreConfigured && !(env.OPERATOR_KEY && env.ALLOW_PLAINTEXT_OPERATOR_KEY === '1')) {
+if (!keystoreConfigured) {
   throw new Error('missing operator key: set OPERATOR_KEYSTORE_FILE + OPERATOR_KEYSTORE_PASSWORD_FILE');
+}
+
+// INT2-1: releases run only when RELEASE_CMD is set AND ENABLE_RELEASE_CMD=1.
+if (env.ENABLE_RELEASE_CMD !== undefined && env.ENABLE_RELEASE_CMD !== '' && !['0', '1'].includes(env.ENABLE_RELEASE_CMD)) {
+  throw new Error('ENABLE_RELEASE_CMD must be 0, 1 or unset');
+}
+// Read at call time so the gate reflects the environment submit() sees.
+function releasesEnabled() {
+  return Boolean(env.RELEASE_CMD) && env.ENABLE_RELEASE_CMD === '1';
+}
+function releaseGateMessage() {
+  if (releasesEnabled()) return 'releases ENABLED: RELEASE_CMD is set and ENABLE_RELEASE_CMD=1';
+  if (env.RELEASE_CMD && env.ENABLE_RELEASE_CMD !== '1') {
+    return 'releases DISABLED: RELEASE_CMD is set but ENABLE_RELEASE_CMD is not 1; no release will be signed or broadcast';
+  }
+  if (!env.RELEASE_CMD && env.ENABLE_RELEASE_CMD === '1') {
+    return 'releases DISABLED: ENABLE_RELEASE_CMD=1 but RELEASE_CMD is unset; no release will be signed or broadcast';
+  }
+  return 'releases DISABLED: RELEASE_CMD is unset and ENABLE_RELEASE_CMD is not 1; no release will be signed or broadcast';
 }
 
 function strip0xSafe(s) { return String(s ?? '').trim().replace(/^0x/i, '').toLowerCase(); }
@@ -67,11 +87,36 @@ if (!['require', 'allow-with-min-confs'].includes(REORG_GUARD_POLICY)) {
 }
 if (!Number.isFinite(BBC_MIN_CONFIRMATIONS)) throw new Error('bad BBC_MIN_CONFIRMATIONS');
 
+// Round 5: stagger the first release attempt by operator index so the three operators do not
+// all broadcast into the same BBC block (the third vote would revert once two votes landed).
+// Operator index 0 goes immediately; index i waits i * STAGGER_BLOCKS BBC blocks after this
+// relayer first saw the burn as Base-finalized. Only the first attempt is delayed.
+function boundedIntEnv(name, fallback, min, max) {
+  const raw = env[name];
+  if (raw === undefined || raw === '') return fallback;
+  if (!/^[0-9]+$/.test(raw)) throw new Error(name + ' must be an integer from ' + min + ' to ' + max);
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < min || n > max) throw new Error(name + ' must be an integer from ' + min + ' to ' + max);
+  return n;
+}
+const STAGGER_BLOCKS = boundedIntEnv('STAGGER_BLOCKS', 3, 0, 5);
+// Required for every relayer, including claims-only mode: there is no default operator index.
+if (env.OPERATOR_INDEX === undefined || env.OPERATOR_INDEX === '') {
+  throw new Error('missing env OPERATOR_INDEX (required, 0, 1 or 2)');
+}
+if (!/^[012]$/.test(env.OPERATOR_INDEX)) {
+  throw new Error('OPERATOR_INDEX must be 0, 1 or 2');
+}
+const OPERATOR_INDEX = Number(env.OPERATOR_INDEX);
+
 // Release states (H-1). Only `confirmed` and `final_already_released` are done.
 export const RELEASE_STATES = ['pending', 'sent', 'confirmed', 'failed_retryable', 'final_already_released'];
 const DONE_STATES = new Set(['confirmed', 'final_already_released']);
 const ONE_BBC = 10n ** 18n;
-const MAX_RELEASE = 100n * ONE_BBC; // vault MAX_RELEASE / token MAX_BURN
+// Round 6: the per-transaction and daily caps are removed by the user's decision. A burn is
+// held for manual review only if its amount is not a positive integer that fits the u128
+// amount field of the vault release payload (16 bytes little-endian).
+const MAX_U128 = (1n << 128n) - 1n;
 
 // M-4: Decode VAULT bech32m at startup and verify it matches VAULT_HEX.
 const vaultAddr = env.VAULT.trim().toLowerCase();
@@ -84,6 +129,35 @@ if (decodedVault.hex !== VAULT_HEX) {
 // BR1-6: the VAULT prefix must match the configured BBC network.
 if (decodedVault.hrp !== EXPECTED_HRP) {
   throw new Error('VAULT prefix ' + decodedVault.hrp + ' does not match BBC_CHAIN_ID ' + BBC_CHAIN_ID + ' (expected ' + EXPECTED_HRP + '1...)');
+}
+
+// Round 5: the vault exports no operator-list view, and the relayer only knows a RELEASE_CMD
+// wrapper path. Verify against public pinned configuration instead, without reading BBC keystores.
+function operatorBbcAddress(name, value) {
+  if (!value) throw new Error('missing env ' + name);
+  let d;
+  try {
+    if (value !== value.trim()) throw new Error('whitespace');
+    d = decodeBbcAddress(value);
+  } catch (e) {
+    throw new Error(name + ': invalid BBC address: ' + e.message);
+  }
+  if (d.hrp !== EXPECTED_HRP) throw new Error(name + ' does not match BBC_CHAIN_ID ' + BBC_CHAIN_ID);
+  if (/^0x0{64}$/.test(d.hex)) throw new Error(name + ' must not be the zero address');
+  return d.hex;
+}
+if (!env.VAULT_OPERATORS) throw new Error('missing env VAULT_OPERATORS');
+const vaultOperators = env.VAULT_OPERATORS.split(',').map((a) => operatorBbcAddress('VAULT_OPERATORS', a));
+if (vaultOperators.length !== 3 || new Set(vaultOperators).size !== 3) {
+  throw new Error('VAULT_OPERATORS must contain three distinct BBC addresses in vault order');
+}
+const operatorBbc = operatorBbcAddress('OPERATOR_BBC_ADDRESS', env.OPERATOR_BBC_ADDRESS);
+const actualOperatorIndex = vaultOperators.indexOf(operatorBbc);
+if (actualOperatorIndex < 0) {
+  throw new Error('OPERATOR_BBC_ADDRESS is not in VAULT_OPERATORS');
+}
+if (actualOperatorIndex !== OPERATOR_INDEX) {
+  throw new Error('OPERATOR_INDEX ' + OPERATOR_INDEX + ' does not match OPERATOR_BBC_ADDRESS position ' + actualOperatorIndex + ' in VAULT_OPERATORS');
 }
 
 // M-3: Prefer encrypted V3 keystore with 0600 permission check; fallback to OPERATOR_KEY for tests.
@@ -133,7 +207,7 @@ function loadOperatorAccount() {
     const wallet = Wallet.fromEncryptedJsonSync(json, pass);
     return privateKeyToAccount(wallet.privateKey);
   }
-  return privateKeyToAccount(env.OPERATOR_KEY);
+  throw new Error('refusing plaintext OPERATOR_KEY: the plaintext fallback is removed');
 }
 
 const strip0x = (s) => String(s ?? '').replace(/^0x/, '').toLowerCase();
@@ -145,6 +219,7 @@ const defaultState = () => ({
   claims: {},
   releases: {},
   submissions: {},
+  windDownDeferred: {},
 });
 const state = fs.existsSync(file)
   ? { ...defaultState(), ...JSON.parse(fs.readFileSync(file, 'utf8')) }
@@ -273,7 +348,58 @@ export function computeBurnId(burnNonce) {
   );
 }
 
-async function sign(log, target = state.claims) {
+// Wind-down view: active u8 | cutoff_nonce u64 LE | cutoff_height u64 LE.
+// Read fresh before signing; never treat an unreadable or malformed view as inactive.
+export async function readWindDown() {
+  try {
+    const view = await rpc('bbc_call', {
+      address: vaultAddr,
+      entry: 'wind_down',
+      args: '',
+      gas_limit: 1_000_000,
+    });
+    if (!view || view.ok !== true || (view.error !== undefined && view.error !== null)) {
+      throw new Error('vault wind_down view unavailable: ' + (view?.error ?? 'malformed response'));
+    }
+    if (typeof view.output !== 'string' || !/^(0x)?[0-9a-fA-F]{34}$/.test(view.output)) {
+      throw new Error('vault wind_down view returned malformed output');
+    }
+    const b = Buffer.from(strip0x(view.output), 'hex');
+    const active = b[0];
+    const cutoffNonce = b.readBigUInt64LE(1);
+    const cutoffHeight = b.readBigUInt64LE(9);
+    if (active !== 0 && active !== 1) throw new Error('vault wind_down view returned invalid active flag');
+    if (active === 0 && (cutoffNonce !== 0n || cutoffHeight !== 0n)) {
+      throw new Error('vault wind_down view returned inconsistent inactive state');
+    }
+    // U7-1: bbc_call reads the tip, so a wind-down younger than the confirmation
+    // depth is not final. Refusals based on it are kept and rechecked.
+    const info = await rpc('bbc_chainInfo');
+    assertPinnedChain(info);
+    if (!Number.isSafeInteger(info.best_height) || info.best_height < 0) {
+      throw new Error('bbc_chainInfo: best_height is not a non-negative integer');
+    }
+    const rec = info.finality?.recommended_confirmations;
+    if (rec !== undefined && (!Number.isSafeInteger(rec) || rec < 0)) {
+      throw new Error('bbc_chainInfo: recommended_confirmations is not a non-negative integer');
+    }
+    const required = Math.max(120, BBC_MIN_CONFIRMATIONS, rec ?? 0);
+    const confirmations = active === 1 ? info.best_height - Number(cutoffHeight) + 1 : 0;
+    const finalized = active === 1 && confirmations >= required && info.finality?.reorg_guard_enforced === true;
+    return { active: active === 1, cutoffNonce, cutoffHeight, finalized };
+  } catch (e) {
+    throw new Error('refusing claim: cannot read vault wind_down view: ' + e.message, { cause: e });
+  }
+}
+
+function allowedByWindDown(view, lockNonce) {
+  if (!view.active) return true;
+  if (typeof lockNonce === 'bigint') return lockNonce >= 0n && lockNonce < view.cutoffNonce;
+  if (typeof lockNonce !== 'string' || !/^(0|[1-9][0-9]*)$/.test(lockNonce)) return false;
+  return BigInt(lockNonce) < view.cutoffNonce;
+}
+
+async function sign(log, target = state.claims, resolved = null) {
   const d = Buffer.from(strip0x(log.data), 'hex');
   if (typeof log.contract !== 'string' || log.contract.toLowerCase() !== vaultAddr) return;
   if (strip0x(log.topic) !== LOCKED_TOPIC || d.length !== 76) return;
@@ -307,6 +433,28 @@ async function sign(log, target = state.claims) {
     height: log.height ?? null,
   };
 
+  const windDown = await readWindDown();
+  if (!allowedByWindDown(windDown, lockNonce)) {
+    if (!windDown.finalized) {
+      state.windDownDeferred ??= {};
+      state.windDownDeferred[claimId] = log;
+      console.error(
+        'deferring claim ' + claimId + ': wind-down is not final and lockNonce ' +
+        lockNonce + ' >= cutoff_nonce ' + windDown.cutoffNonce,
+      );
+      return;
+    }
+    if (target === state.claims) {
+      if (state.windDownDeferred) delete state.windDownDeferred[claimId];
+    } else if (resolved) {
+      resolved.add(claimId);
+    }
+    console.error(
+      'refusing to sign claim ' + claimId + ': wind-down is active and lockNonce ' +
+      lockNonce + ' >= cutoff_nonce ' + windDown.cutoffNonce,
+    );
+    return;
+  }
   const signature = await account.signTypedData({
     domain: claimDomain(EVM_CHAIN_ID, TOKEN_ADDR),
     types: EIP712_TYPES,
@@ -315,6 +463,11 @@ async function sign(log, target = state.claims) {
   });
 
   target[claimId] = { ...claim, signer: account.address, signature };
+  if (target === state.claims) {
+    if (state.windDownDeferred) delete state.windDownDeferred[claimId];
+  } else if (resolved) {
+    resolved.add(claimId);
+  }
 }
 
 // H-2 / BR1-2: refuse to work with a node on another BBC chain or genesis.
@@ -327,6 +480,49 @@ export function assertPinnedChain(info) {
   }
   if (typeof info.genesis_id !== 'string' || strip0x(info.genesis_id) !== BBC_GENESIS_ID) {
     throw new Error('BBC_RPC genesis_id mismatch (or missing): expected pinned BBC_GENESIS_ID');
+  }
+}
+
+// U7-1a: keep deferred claims until this whole recheck commits a final decision:
+// the signed claim is stored, or a finalized wind-down refuses it.
+async function recheckDeferredClaims() {
+  const deferred = state.windDownDeferred;
+  if (!deferred || !Object.keys(deferred).length) return;
+  const entries = Object.entries(deferred);
+  const staged = {};
+  const resolved = new Set();
+  for (const [id, log] of entries) {
+    if (state.claims[id]) {
+      resolved.add(id);
+      continue;
+    }
+    await sign(log, staged, resolved);
+  }
+  if (Object.keys(staged).length) {
+    const windDown = await readWindDown();
+    for (const [id, claim] of Object.entries(staged)) {
+      if (!allowedByWindDown(windDown, claim.lockNonce)) {
+        delete staged[id];
+        if (windDown.finalized) {
+          resolved.add(id);
+        } else {
+          resolved.delete(id);
+          deferred[id] = entries.find(([entryId]) => entryId === id)[1];
+        }
+      }
+    }
+  }
+  const beforeDeferred = { ...deferred };
+  const added = Object.keys(staged);
+  Object.assign(state.claims, staged);
+  for (const id of resolved) delete deferred[id];
+  try {
+    save();
+  } catch (e) {
+    for (const id of added) delete state.claims[id];
+    for (const id of Object.keys(deferred)) delete deferred[id];
+    Object.assign(deferred, beforeDeferred);
+    throw e;
   }
 }
 
@@ -346,6 +542,7 @@ async function poll() {
   // M-2: never fewer than 120 confirmations, whatever the node recommends.
   const requiredConfs = Math.max(120, BBC_MIN_CONFIRMATIONS, rec ?? 0);
   const safe = info.best_height - requiredConfs;
+  await recheckDeferredClaims();
   while (state.next <= safe) {
     const to = Math.min(state.next + 999, safe);
     // M-1: Buffer ALL pages for [state.next, to] before signing/committing any claim.
@@ -371,8 +568,35 @@ async function poll() {
     // BR1-5: sign into a temporary map and merge only after every log in the range
     // succeeded, so a malformed log mid-range leaves nothing visible in state.claims.
     const staged = {};
-    for (const log of rangeLogs) await sign(log, staged);
+    const resolved = new Set();
+    for (const log of rangeLogs) await sign(log, staged, resolved);
+    // Wind-down may have completed while this range was being signed.
+    if (Object.keys(staged).length) {
+      const windDown = await readWindDown();
+      for (const [id, claim] of Object.entries(staged)) {
+        if (!allowedByWindDown(windDown, claim.lockNonce)) {
+          if (!windDown.finalized) {
+            resolved.delete(id);
+            const source = rangeLogs.find((log) => computeClaimId('0x' + strip0x(log.txid), log.index) === id);
+            if (source) {
+              state.windDownDeferred ??= {};
+              state.windDownDeferred[id] = source;
+            }
+            console.error('deferring claim ' + id + ': lockNonce ' + claim.lockNonce +
+              ' >= wind-down cutoff_nonce ' + windDown.cutoffNonce + ' before wind-down is final');
+          } else {
+            resolved.add(id);
+            console.error('discarding claim ' + id + ': lockNonce ' + claim.lockNonce +
+              ' >= wind-down cutoff_nonce ' + windDown.cutoffNonce);
+          }
+          delete staged[id];
+        }
+      }
+    }
     Object.assign(state.claims, staged);
+    if (state.windDownDeferred) {
+      for (const id of resolved) delete state.windDownDeferred[id];
+    }
     state.next = to + 1;
     save();
   }
@@ -403,6 +627,7 @@ async function fetchBurnLogsChunked(client, fromBlock, toBlock, initialStep = 50
 }
 
 async function pollBurns(client = evm) {
+  staggerAnchorCache = undefined;
   if ((await client.getChainId()) !== EVM_CHAIN_ID) {
     throw new Error('EVM_RPC is on the wrong chain');
   }
@@ -420,7 +645,15 @@ async function pollBurns(client = evm) {
       throw new Error('Burned event burnId mismatch for nonce ' + args.burnNonce);
     }
     const key = expectedId.toLowerCase();
-    if (state.releases[key]) continue;
+    if (state.releases[key]) {
+      // Round 5: fill in a missing stagger anchor once (records from older relayers).
+      const old = state.releases[key];
+      if (old.payload && !Number.isSafeInteger(old.staggerBbcHeight) && (old.attempts || 0) === 0) {
+        const h = await staggerAnchorHeight();
+        if (h !== null) old.staggerBbcHeight = h;
+      }
+      continue;
+    }
     // BR2-6: no silent skip here. Out-of-range amounts fall through to the manual_review
     // check below, so operators are alerted instead of the burn disappearing.
 
@@ -431,8 +664,8 @@ async function pollBurns(client = evm) {
     if (!/^0x[0-9a-f]{64}$/.test(bbcTo)) manualReason = 'bbcTo is not 32-byte hex';
     else if (bbcTo === VAULT_HEX) manualReason = 'bbcTo is the vault itself (vault.release refuses it)';
     else if (/^0x0{64}$/.test(bbcTo)) manualReason = 'bbcTo is the zero address';
-    else if (typeof args.amount !== 'bigint' || args.amount <= 0n || args.amount > MAX_RELEASE) {
-      manualReason = 'amount out of range (0, 100 BBC]';
+    else if (typeof args.amount !== 'bigint' || args.amount <= 0n || args.amount > MAX_U128) {
+      manualReason = 'amount is not a positive integer within u128';
     }
     if (manualReason) {
       console.error('!!! ALERT: release', String(args.burnNonce), 'marked manual_review:', manualReason, '- see docs/MANUAL-REVIEW.md');
@@ -455,6 +688,8 @@ async function pollBurns(client = evm) {
       continue;
     }
 
+    const staggerBbcHeight = await staggerAnchorHeight();
+
     const le16 = Buffer.from(args.amount.toString(16).padStart(32, '0'), 'hex').reverse().toString('hex');
     state.releases[key] = {
       burnNonce: String(args.burnNonce),
@@ -470,10 +705,28 @@ async function pollBurns(client = evm) {
       receiptStatus: null,
       submitted: false,
       attempts: 0,
+      ...(staggerBbcHeight !== null ? { staggerBbcHeight } : {}),
     };
   }
   state.evmNext = finalizedHeight + 1;
   save();
+}
+
+// Round 5: BBC tip height when a burn is first seen as Base-finalized. Cached per pollBurns
+// call. Returns null if the height cannot be read; the anchor is then set on a later poll or
+// on the first submit pass, and the stagger is never allowed to block a release for good.
+let staggerAnchorCache;
+async function staggerAnchorHeight() {
+  if (staggerAnchorCache !== undefined) return staggerAnchorCache;
+  try {
+    const info = await rpc('bbc_chainInfo');
+    assertPinnedChain(info);
+    staggerAnchorCache = Number.isSafeInteger(info.best_height) && info.best_height >= 0 ? info.best_height : null;
+  } catch (e) {
+    console.warn('release stagger: cannot read BBC height for the stagger anchor:', e.message);
+    staggerAnchorCache = null;
+  }
+  return staggerAnchorCache;
 }
 
 // Normalise records written by older relayer versions (submitted: true/false).
@@ -695,12 +948,15 @@ function setReleaseState(r, st) {
 // confirmed VaultReleased for the burn. Pending txids are tracked and never re-sent while
 // they can still be included.
 async function submit() {
-  if (!env.RELEASE_CMD) return;
+  if (!releasesEnabled()) return;
   for (const r of Object.values(state.releases)) {
     let st = releaseState(r);
     if (DONE_STATES.has(st) || st === 'manual_review') continue;
     if (!r.payload) continue;
     r.releaseTxids = r.releaseTxids || [];
+
+    // Round 5: delay only this operator's first attempt for this burn.
+    if (await staggerHolds(r, st)) continue;
 
     if (st === 'sent') {
       try {
@@ -718,21 +974,33 @@ async function submit() {
     r.attempts = (r.attempts || 0) + 1;
     let out = '';
     let code = 0;
+    let errOut = '';
     try {
       const res = await run(env.RELEASE_CMD, [r.payload], { timeout: 900_000 });
       out = res.stdout;
     } catch (e) {
       out = e.stdout ?? '';
+      errOut = String(e.stderr ?? '');
       code = typeof e.code === 'number' ? e.code : -1;
       r.lastError = e.message;
     }
     const parsed = parseSignerOutput(out);
+    // R3-S1: ignore tracking data when the signer says this invocation sent nothing.
+    // Ambiguous broadcast failures do not carry these markers and remain tracked.
+    const legacyUnsent = code === 5 && /^error: (?:released view is positive but no confirmed VaultReleased yet; not broadcasting, retry later|AlreadyExists but no confirmed VaultReleased for this burn; retry later)\s*$/m.test(errOut);
+    const unsent = /^broadcast none\s*$/m.test(String(out)) || legacyUnsent;
+    if (unsent) {
+      parsed.txid = null;
+      parsed.validUntil = null;
+    }
     if (parsed.txid && !r.releaseTxids.includes(parsed.txid)) r.releaseTxids.push(parsed.txid);
     if (parsed.validUntil != null) r.validUntil = parsed.validUntil;
 
     if (code === 0) {
       if (parsed.status === 'already_released') {
-        setReleaseState(r, 'final_already_released');
+        // R3-S2: verify at least 120 confirmations ourselves before finalizing.
+        const done = await burnReleasedConfirmed(r.burnId).catch(() => false);
+        setReleaseState(r, done ? 'final_already_released' : (parsed.txid ? 'sent' : 'pending'));
       } else if (parsed.txid) {
         // Exit 0 is only trusted after we verify the receipt ourselves.
         setReleaseState(r, 'sent');
@@ -744,7 +1012,8 @@ async function submit() {
       }
       if (DONE_STATES.has(r.state)) r.lastError = null;
     } else if (code === 5) {
-      // Pending: broadcast but not yet confirmed, or AlreadyExists without a confirmed release.
+      // Pending: with a txid, a broadcast was attempted and is tracked. Without a txid,
+      // nothing was sent: remain pending and retry on the normal 30 s loop.
       setReleaseState(r, parsed.txid ? 'sent' : 'pending');
       if (r.state === 'pending' && (await burnReleasedConfirmed(r.burnId).catch(() => false))) {
         setReleaseState(r, 'final_already_released');
@@ -759,6 +1028,38 @@ async function submit() {
     save();
     if (!DONE_STATES.has(r.state)) console.error('release', r.burnNonce, r.state, r.lastError ?? '');
   }
+}
+
+// Round 5: true while this operator must keep waiting before its first release attempt.
+// The stagger never applies once an attempt was made (attempts > 0), a txid is tracked, or
+// the record is `sent`, so retries are never delayed. If the BBC height cannot be read, or
+// the chain is more than STAGGER_MAX_ROLLBACK blocks below the anchor (a deep reorg or a
+// replaced node), the operator proceeds instead of waiting.
+const STAGGER_MAX_ROLLBACK = 120;
+async function staggerHolds(r, st) {
+  const wait = OPERATOR_INDEX * STAGGER_BLOCKS;
+  if (wait === 0) return false;
+  if ((r.attempts || 0) > 0 || r.releaseTxids.length > 0 || st === 'sent') return false;
+  let best;
+  try {
+    const info = await rpc('bbc_chainInfo');
+    assertPinnedChain(info);
+    if (!Number.isSafeInteger(info.best_height) || info.best_height < 0) throw new Error('bad best_height');
+    best = info.best_height;
+  } catch (e) {
+    console.warn('release', r.burnNonce, 'stagger: cannot read BBC height; not delaying:', e.message);
+    return false;
+  }
+  if (!Number.isSafeInteger(r.staggerBbcHeight) || r.staggerBbcHeight < 0) {
+    r.staggerBbcHeight = best;
+    save();
+  }
+  if (best < r.staggerBbcHeight - STAGGER_MAX_ROLLBACK) {
+    console.warn('release', r.burnNonce, 'stagger: BBC height far below the anchor; not delaying');
+    return false;
+  }
+  if (best >= r.staggerBbcHeight + wait) return false;
+  return true;
 }
 
 // CW-3: unresolved manual_review burns hold user funds until two operators resolve them.
@@ -786,6 +1087,12 @@ async function submitClaims(client = evm, wallet = evmWallet) {
   for (const claim of Object.values(state.claims)) {
     const sub = state.submissions[claim.claimId];
     if (sub?.status === 'confirmed' || sub?.status === 'already_claimed') continue;
+
+    const windDown = await readWindDown();
+    if (!allowedByWindDown(windDown, claim.lockNonce)) {
+      console.error('refusing to submit claim ' + claim.claimId + ': wind-down cutoff');
+      continue;
+    }
 
     const sigs = [claim.signature];
     for (const url of peerUrls) {
@@ -874,6 +1181,35 @@ if (isMain) {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       return res.end(cachedHtml);
     }
+    if (urlPath === '/wind-down') {
+      void (async () => {
+      try {
+        const info = await rpc('bbc_chainInfo');
+        assertPinnedChain(info);
+        const view = await rpc('bbc_call', { address: vaultAddr, entry: 'wind_down', args: '', gas_limit: 1_000_000 });
+        if (!view || view.ok !== true) throw new Error('vault wind_down view unavailable');
+        const d = decodeWindDownStatus(view.output);
+        const rec = info.finality?.recommended_confirmations;
+        if (!Number.isSafeInteger(rec) || rec <= 0 || !Number.isSafeInteger(info.best_height)) throw new Error('BBC finality information unavailable');
+        const required = Math.max(120, BBC_MIN_CONFIRMATIONS, rec);
+        const confirmations = d.active ? info.best_height - Number(d.cutoffHeight) + 1 : 0;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({
+          vault: vaultAddr,
+          active: d.active,
+          cutoffNonce: d.cutoffNonce.toString(),
+          cutoffHeight: d.cutoffHeight.toString(),
+          confirmations,
+          requiredConfirmations: required,
+          finalized: d.active && confirmations >= required && info.finality?.reorg_guard_enforced === true,
+        }));
+      } catch (e) {
+        res.writeHead(503, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ error: e.message }));
+      }
+      })();
+      return;
+    }
     if (urlPath === '/status') {
       const allReleases = Object.values(state.releases);
       res.writeHead(200, legacyCorsHeaders(urlPath, req.headers.origin));
@@ -915,12 +1251,25 @@ if (isMain) {
         res.writeHead(400, legacyCorsHeaders(urlPath, req.headers.origin));
         return res.end(JSON.stringify({ error: 'invalid evm address' }));
       }
-      res.writeHead(200, legacyCorsHeaders(urlPath, req.headers.origin));
-      return res.end(JSON.stringify(Object.values(state.claims).filter((c) => c.to.toLowerCase() === who)));
+      const claims = Object.values(state.claims).filter((c) => c.to.toLowerCase() === who);
+      if (!claims.length) {
+        res.writeHead(200, legacyCorsHeaders(urlPath, req.headers.origin));
+        return res.end(JSON.stringify([]));
+      }
+      readWindDown().then((windDown) => {
+        res.writeHead(200, legacyCorsHeaders(urlPath, req.headers.origin));
+        res.end(JSON.stringify(claims.filter((c) => allowedByWindDown(windDown, c.lockNonce))));
+      }).catch((e) => {
+        console.error(e.message);
+        res.writeHead(503, legacyCorsHeaders(urlPath, req.headers.origin));
+        res.end(JSON.stringify({ error: 'cannot read vault wind_down view; claims withheld' }));
+      });
+      return;
     }
     res.writeHead(404, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ error: 'not found' }));
   }).listen(Number(env.PORT || 8787), env.HOST || '127.0.0.1');
+  console.log(releaseGateMessage());
 
   for (;;) {
     for (const job of [poll, pollBurns, submit, submitClaims]) {

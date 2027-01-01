@@ -68,18 +68,14 @@ fn lock_emits_nonce_sender_evm_amount() {
 }
 
 #[test]
-fn lock_rejects_zero_over_cap_zero_evm_and_bad_len() {
+fn lock_rejects_zero_zero_evm_and_bad_len_but_has_no_cap() {
     let mut h = host();
     assert_eq!(do_lock(&mut h, USER, 0), Err(Error::InvalidArgument));
-    assert_eq!(
-        do_lock(&mut h, USER, MAX_LOCK + 1),
-        Err(Error::InvalidArgument)
-    );
     h.value = ONE_BBC;
     assert_eq!(h.run(USER, &[0u8; 20], lock), Err(Error::InvalidArgument));
     assert_eq!(h.run(USER, &EVM[..19], lock), Err(Error::InvalidArgument));
     h.value = 0;
-    do_lock(&mut h, USER, MAX_LOCK).unwrap();
+    do_lock(&mut h, USER, 5_000 * ONE_BBC).unwrap();
     assert!(h.events.len() == 1);
 }
 
@@ -151,10 +147,6 @@ fn release_rejects_bad_fields_value_and_length() {
         Err(Error::InvalidArgument)
     );
     assert_eq!(
-        release_as(&mut h, OP1, &proposal(1, RECIP, MAX_RELEASE + 1)),
-        Err(Error::InvalidArgument)
-    );
-    assert_eq!(
         release_as(&mut h, OP1, &proposal(1, RECIP, ONE_BBC)[..79]),
         Err(Error::InvalidArgument)
     );
@@ -164,31 +156,6 @@ fn release_rejects_bad_fields_value_and_length() {
         Err(Error::InvalidArgument)
     );
     h.value = 0;
-}
-
-#[test]
-fn per_tx_release_cap_is_100_bbc() {
-    let mut h = host();
-    released(&mut h, 1, MAX_RELEASE).unwrap();
-    assert_eq!(h.transfers, vec![(RECIP, MAX_RELEASE)]);
-}
-
-#[test]
-fn daily_release_cap_is_1000_bbc_and_resets_next_day() {
-    let mut h = host();
-    for burn in 0..10u8 {
-        released(&mut h, burn, MAX_RELEASE).unwrap();
-    }
-    assert_eq!(h.transfers.len(), 10);
-    // 1,001st BBC is refused; the failed vote is rolled back.
-    let p = proposal(50, RECIP, ONE_BBC);
-    release_as(&mut h, OP1, &p).unwrap();
-    assert_eq!(release_as(&mut h, OP2, &p), Err(Error::InvalidState));
-    assert_eq!(h.transfers.len(), 10);
-    // Next day (2,880 blocks) the cap resets and the pending proposal can complete.
-    h.height += DAY_BLOCKS;
-    release_as(&mut h, OP2, &p).unwrap();
-    assert_eq!(h.transfers.len(), 11);
 }
 
 #[test]
@@ -282,42 +249,6 @@ fn release_vote_event_carries_burn_id() {
 }
 
 #[test]
-fn views_report_paused_daily_remaining_and_day_index() {
-    let mut h = host();
-    assert_eq!(view(&mut h, paused, &[], 0).unwrap(), vec![0]);
-    assert_eq!(
-        view(&mut h, daily_remaining, &[], 0).unwrap(),
-        DAILY_RELEASE_LIMIT.to_le_bytes()
-    );
-    assert_eq!(
-        view(&mut h, day_index, &[], 0).unwrap(),
-        (10_000u64 / DAY_BLOCKS).to_le_bytes()
-    );
-    // Three releases of 100 BBC today: 700 BBC left.
-    for burn in 0..3u8 {
-        released(&mut h, burn, MAX_RELEASE).unwrap();
-    }
-    assert_eq!(
-        view(&mut h, daily_remaining, &[], 0).unwrap(),
-        (DAILY_RELEASE_LIMIT - 3 * MAX_RELEASE).to_le_bytes()
-    );
-    // Next day the allowance is full again.
-    h.height += DAY_BLOCKS;
-    assert_eq!(
-        view(&mut h, daily_remaining, &[], 0).unwrap(),
-        DAILY_RELEASE_LIMIT.to_le_bytes()
-    );
-    assert_eq!(
-        view(&mut h, day_index, &[], 0).unwrap(),
-        (10_000u64 / DAY_BLOCKS + 1).to_le_bytes()
-    );
-    // Pause shows up.
-    h.run(OP1, &[], pause).unwrap();
-    h.run(OP2, &[], pause).unwrap();
-    assert_eq!(view(&mut h, paused, &[], 0).unwrap(), vec![1]);
-}
-
-#[test]
 fn views_reject_input_and_value_and_change_nothing() {
     let mut h = host();
     let before = h.storage.clone();
@@ -362,4 +293,302 @@ fn cw5_released_view_reads_release_record() {
         Err(Error::InvalidArgument)
     );
     h.value = 0;
+}
+
+#[test]
+fn r6_locks_and_releases_have_no_per_tx_or_daily_cap() {
+    let mut h = host();
+    // Far above the old 100 BBC per-transaction cap.
+    do_lock(&mut h, USER, 5_000 * ONE_BBC).unwrap();
+    let big = 1_000 * ONE_BBC;
+    released(&mut h, 1, big).unwrap();
+    assert_eq!(h.transfers, vec![(RECIP, big)]);
+    // Far above the old 1,000 BBC daily cap, within one day and across the old day boundary.
+    for burn in 2..8u8 {
+        released(&mut h, burn, big).unwrap();
+    }
+    h.height += DAY_BLOCKS;
+    released(&mut h, 8, 2_000 * ONE_BBC).unwrap();
+    assert_eq!(h.transfers.len(), 8);
+    assert_eq!(h.transfers.last(), Some(&(RECIP, 2_000 * ONE_BBC)));
+    // Zero is still refused on both paths.
+    assert_eq!(do_lock(&mut h, USER, 0), Err(Error::InvalidArgument));
+    assert_eq!(
+        release_as(&mut h, OP1, &proposal(9, RECIP, 0)),
+        Err(Error::InvalidArgument)
+    );
+}
+
+#[test]
+fn r6_pause_still_blocks_large_locks_and_releases() {
+    let mut h = host();
+    h.run(OP1, &[], pause).unwrap();
+    h.run(OP2, &[], pause).unwrap();
+    assert_eq!(
+        do_lock(&mut h, USER, 5_000 * ONE_BBC),
+        Err(Error::InvalidState)
+    );
+    let p = proposal(1, RECIP, 5_000 * ONE_BBC);
+    assert_eq!(release_as(&mut h, OP1, &p), Err(Error::InvalidState));
+    h.run(OP1, &[], unpause).unwrap();
+    h.run(OP3, &[], unpause).unwrap();
+    do_lock(&mut h, USER, 5_000 * ONE_BBC).unwrap();
+    release_as(&mut h, OP1, &p).unwrap();
+    release_as(&mut h, OP2, &p).unwrap();
+    assert_eq!(h.transfers, vec![(RECIP, 5_000 * ONE_BBC)]);
+}
+
+#[test]
+fn views_report_paused_unlimited_daily_remaining_and_day_index() {
+    let mut h = host();
+    assert_eq!(view(&mut h, paused, &[], 0).unwrap(), vec![0]);
+    assert_eq!(
+        view(&mut h, daily_remaining, &[], 0).unwrap(),
+        u128::MAX.to_le_bytes()
+    );
+    assert_eq!(
+        view(&mut h, day_index, &[], 0).unwrap(),
+        (10_000u64 / DAY_BLOCKS).to_le_bytes()
+    );
+    released(&mut h, 1, 3_000 * ONE_BBC).unwrap();
+    assert_eq!(
+        view(&mut h, daily_remaining, &[], 0).unwrap(),
+        u128::MAX.to_le_bytes()
+    );
+    h.height += DAY_BLOCKS;
+    assert_eq!(
+        view(&mut h, day_index, &[], 0).unwrap(),
+        (10_000u64 / DAY_BLOCKS + 1).to_le_bytes()
+    );
+    h.run(OP1, &[], pause).unwrap();
+    h.run(OP2, &[], pause).unwrap();
+    assert_eq!(view(&mut h, paused, &[], 0).unwrap(), vec![1]);
+}
+
+#[test]
+fn r6_enter_wind_down_needs_two_operators_and_stops_only_locks() {
+    let mut h = host();
+    assert_eq!(view(&mut h, wind_down, &[], 0).unwrap(), vec![0; 17]);
+    // Strangers cannot vote.
+    assert_eq!(
+        h.run(STRANGER, &[], enter_wind_down),
+        Err(Error::Unauthorized)
+    );
+    h.run(OP1, &[], enter_wind_down).unwrap();
+    // One vote is not enough, and the same operator cannot vote twice.
+    assert_eq!(h.run(OP1, &[], enter_wind_down), Err(Error::AlreadyExists));
+    assert_eq!(view(&mut h, wind_down, &[], 0).unwrap(), vec![0; 17]);
+    do_lock(&mut h, USER, ONE_BBC).unwrap();
+    let (_, data) = h.events.last().unwrap().clone();
+    assert_eq!(data[60..], ONE_BBC.to_le_bytes());
+
+    h.run(OP3, &[], enter_wind_down).unwrap();
+    assert_eq!(view(&mut h, wind_down, &[], 0).unwrap()[0], 1);
+    // Event: cutoff nonce u64 LE (1, after one lock) | cutoff height u64 LE (10,000).
+    let mut ev = 1u64.to_le_bytes().to_vec();
+    ev.extend_from_slice(&10_000u64.to_le_bytes());
+    assert!(h.events.iter().any(|(t, d)| *t == WOUND_DOWN && *d == ev));
+    let mut expect = vec![1u8];
+    expect.extend_from_slice(&ev);
+    assert_eq!(view(&mut h, wind_down, &[], 0).unwrap(), expect);
+    // New locks are refused; releases still work, including large ones.
+    assert_eq!(do_lock(&mut h, USER, ONE_BBC), Err(Error::InvalidState));
+    released(&mut h, 1, 2_000 * ONE_BBC).unwrap();
+    assert_eq!(h.transfers, vec![(RECIP, 2_000 * ONE_BBC)]);
+    // One-way: further wind-down votes are refused and it stays on.
+    assert_eq!(h.run(OP2, &[], enter_wind_down), Err(Error::InvalidState));
+    // Pause and unpause still work and do not clear wind-down.
+    h.run(OP1, &[], pause).unwrap();
+    h.run(OP2, &[], pause).unwrap();
+    assert_eq!(
+        release_as(&mut h, OP1, &proposal(2, RECIP, ONE_BBC)),
+        Err(Error::InvalidState)
+    );
+    h.run(OP2, &[], unpause).unwrap();
+    h.run(OP3, &[], unpause).unwrap();
+    released(&mut h, 2, ONE_BBC).unwrap();
+    assert_eq!(view(&mut h, wind_down, &[], 0).unwrap()[0], 1);
+    assert_eq!(do_lock(&mut h, USER, ONE_BBC), Err(Error::InvalidState));
+}
+
+#[test]
+fn r6_enter_wind_down_vote_event_and_input_checks() {
+    let mut h = host();
+    h.run(OP2, &[], enter_wind_down).unwrap();
+    let (t, data) = h.events.last().unwrap().clone();
+    assert_eq!(t, VOTE);
+    assert_eq!(data, vec![4, 1, 2]);
+    assert_eq!(
+        h.run(OP1, &[1], enter_wind_down),
+        Err(Error::InvalidArgument)
+    );
+    h.value = 1;
+    assert_eq!(
+        h.run(OP1, &[], enter_wind_down),
+        Err(Error::InvalidArgument)
+    );
+    h.value = 0;
+    assert_eq!(
+        view(&mut h, wind_down, &[1], 0),
+        Err(Error::InvalidArgument)
+    );
+}
+
+#[test]
+fn r6_wind_down_view_reports_cutoff_nonce_and_height() {
+    let mut h = host();
+    // Three locks before wind-down get nonces 0, 1 and 2.
+    for _ in 0..3 {
+        do_lock(&mut h, USER, ONE_BBC).unwrap();
+    }
+    h.run(OP1, &[], enter_wind_down).unwrap();
+    // The cutoff is fixed by the completing vote, not the first vote.
+    h.height = 12_345;
+    h.run(OP2, &[], enter_wind_down).unwrap();
+    let out = view(&mut h, wind_down, &[], 0).unwrap();
+    assert_eq!(out.len(), 17);
+    assert_eq!(out[0], 1);
+    assert_eq!(u64::from_le_bytes(out[1..9].try_into().unwrap()), 3);
+    assert_eq!(u64::from_le_bytes(out[9..17].try_into().unwrap()), 12_345);
+    // Locks with nonce 0, 1, 2 are pre-cutoff; nonce 3 was never issued.
+    // Later blocks do not change the recorded cutoff.
+    h.height = 20_000;
+    assert_eq!(view(&mut h, wind_down, &[], 0).unwrap(), out);
+    // Pause wins: while paused, releases are refused even in wind-down.
+    h.run(OP1, &[], pause).unwrap();
+    h.run(OP2, &[], pause).unwrap();
+    assert_eq!(
+        release_as(&mut h, OP1, &proposal(7, RECIP, ONE_BBC)),
+        Err(Error::InvalidState)
+    );
+    assert_eq!(do_lock(&mut h, USER, ONE_BBC), Err(Error::InvalidState));
+}
+
+#[test]
+fn r6_wind_down_with_no_locks_has_cutoff_nonce_zero() {
+    let mut h = host();
+    h.run(OP2, &[], enter_wind_down).unwrap();
+    h.run(OP3, &[], enter_wind_down).unwrap();
+    let out = view(&mut h, wind_down, &[], 0).unwrap();
+    assert_eq!(out[0], 1);
+    assert_eq!(u64::from_le_bytes(out[1..9].try_into().unwrap()), 0);
+    assert_eq!(u64::from_le_bytes(out[9..17].try_into().unwrap()), 10_000);
+}
+
+fn pending_vote_view(h: &mut MockHost) -> (u8, u64, u64) {
+    let out = view(h, wind_down_vote, &[], 0).unwrap();
+    assert_eq!(out.len(), 17);
+    (
+        out[0],
+        u64::from_le_bytes(out[1..9].try_into().unwrap()),
+        u64::from_le_bytes(out[9..17].try_into().unwrap()),
+    )
+}
+
+#[test]
+fn wind_down_vote_is_valid_until_the_last_block_before_expiry() {
+    let mut h = host();
+    assert_eq!(pending_vote_view(&mut h), (0, 0, 0));
+    h.run(OP1, &[], enter_wind_down).unwrap();
+    assert_eq!(pending_vote_view(&mut h), (1, 10_000, 12_880));
+    h.height = 10_000 + WIND_DOWN_VOTE_EXPIRY_BLOCKS - 1;
+    h.run(OP2, &[], enter_wind_down).unwrap();
+    assert_eq!(view(&mut h, wind_down, &[], 0).unwrap()[0], 1);
+    assert_eq!(pending_vote_view(&mut h), (0, 0, 0));
+}
+
+#[test]
+fn expired_wind_down_vote_does_not_combine_with_a_later_vote() {
+    let mut h = host();
+    h.height = 0;
+    h.run(OP1, &[], enter_wind_down).unwrap();
+    assert_eq!(pending_vote_view(&mut h), (1, 0, 2_880));
+    h.height = WIND_DOWN_VOTE_EXPIRY_BLOCKS;
+    assert_eq!(pending_vote_view(&mut h), (0, 0, 0));
+    h.run(OP2, &[], enter_wind_down).unwrap();
+    assert_eq!(view(&mut h, wind_down, &[], 0).unwrap(), vec![0; 17]);
+    assert_eq!(pending_vote_view(&mut h), (2, 2_880, 5_760));
+    assert_eq!(h.events.last().unwrap(), &(VOTE, vec![4, 1, 2]));
+    do_lock(&mut h, USER, ONE_BBC).unwrap();
+
+    h.height = 5_760;
+    h.run(OP2, &[], enter_wind_down).unwrap();
+    assert_eq!(pending_vote_view(&mut h), (2, 5_760, 8_640));
+    h.run(OP1, &[], enter_wind_down).unwrap();
+    let out = view(&mut h, wind_down, &[], 0).unwrap();
+    assert_eq!(out[0], 1);
+    assert_eq!(u64::from_le_bytes(out[1..9].try_into().unwrap()), 1);
+}
+
+#[test]
+fn operator_can_cancel_only_its_own_pending_wind_down_vote() {
+    let mut h = host();
+    assert_eq!(
+        h.run(OP1, &[], cancel_wind_down_vote),
+        Err(Error::InvalidState)
+    );
+    h.run(OP1, &[], enter_wind_down).unwrap();
+    assert_eq!(
+        h.run(STRANGER, &[], cancel_wind_down_vote),
+        Err(Error::Unauthorized)
+    );
+    assert_eq!(
+        h.run(OP2, &[], cancel_wind_down_vote),
+        Err(Error::InvalidState)
+    );
+    assert_eq!(
+        h.run(OP1, &[1], cancel_wind_down_vote),
+        Err(Error::InvalidArgument)
+    );
+    h.value = 1;
+    assert_eq!(
+        h.run(OP1, &[], cancel_wind_down_vote),
+        Err(Error::InvalidArgument)
+    );
+    h.value = 0;
+    assert_eq!(pending_vote_view(&mut h).0, 1);
+
+    h.run(OP1, &[], cancel_wind_down_vote).unwrap();
+    assert_eq!(
+        h.events.last().unwrap(),
+        &(WIND_DOWN_VOTE_CANCELLED, vec![0])
+    );
+    assert_eq!(pending_vote_view(&mut h), (0, 0, 0));
+
+    h.run(OP2, &[], enter_wind_down).unwrap();
+    assert_eq!(view(&mut h, wind_down, &[], 0).unwrap()[0], 0);
+    assert_eq!(pending_vote_view(&mut h).0, 2);
+    h.run(OP1, &[], enter_wind_down).unwrap();
+    assert_eq!(view(&mut h, wind_down, &[], 0).unwrap()[0], 1);
+
+    assert_eq!(
+        h.run(OP1, &[], cancel_wind_down_vote),
+        Err(Error::InvalidState)
+    );
+    assert_eq!(view(&mut h, wind_down, &[], 0).unwrap()[0], 1);
+}
+
+#[test]
+fn wind_down_vote_can_be_cancelled_while_paused_and_view_rejects_input() {
+    let mut h = host();
+    h.run(OP1, &[], pause).unwrap();
+    h.run(OP2, &[], pause).unwrap();
+    h.run(OP3, &[], enter_wind_down).unwrap();
+    assert_eq!(
+        view(&mut h, wind_down_vote, &[1], 0),
+        Err(Error::InvalidArgument)
+    );
+    assert_eq!(
+        view(&mut h, wind_down_vote, &[], 1),
+        Err(Error::InvalidArgument)
+    );
+    h.run(OP3, &[], cancel_wind_down_vote).unwrap();
+    assert_eq!(pending_vote_view(&mut h), (0, 0, 0));
+
+    h.run(OP3, &[], enter_wind_down).unwrap();
+    h.height += WIND_DOWN_VOTE_EXPIRY_BLOCKS;
+    assert_eq!(
+        h.run(OP3, &[], cancel_wind_down_vote),
+        Err(Error::InvalidState)
+    );
 }

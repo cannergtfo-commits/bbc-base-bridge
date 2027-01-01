@@ -58,7 +58,7 @@ contract WrappedBBCFuzzTest is Test {
         if (recipient == address(0) || recipient == address(token)) recipient = address(0xA11CE);
         if (bbcTo == bytes32(0) || bbcTo == VAULT) bbcTo = bytes32(uint256(0xCAFE));
 
-        mintAmt = bound(mintAmt, 1, token.MAX_CLAIM());
+        mintAmt = bound(mintAmt, 1, uint256(type(uint128).max));
         burnAmt = bound(burnAmt, 1, mintAmt);
 
         bytes32 digest = token.claimDigest(txId, eventIdx, lockNonce, recipient, mintAmt);
@@ -88,7 +88,7 @@ contract WrappedBBCFuzzTest is Test {
     ) public {
         if (txId == bytes32(0)) txId = bytes32(uint256(1));
         if (recipient == address(0) || recipient == address(token)) recipient = address(0xA11CE);
-        amount = bound(amount, 1, token.MAX_CLAIM());
+        amount = bound(amount, 1, uint256(type(uint128).max));
         tamperWhich = uint8(bound(tamperWhich, 0, 4));
 
         bytes32 digest = token.claimDigest(txId, eventIdx, lockNonce, recipient, amount);

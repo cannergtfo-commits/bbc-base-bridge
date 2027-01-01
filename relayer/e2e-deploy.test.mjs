@@ -226,9 +226,11 @@ test('BR2-2: burn checks deployment, token, genesis and amount; runbook uses onl
   const f = await fixture(t);
   const ok = await f.burn();
   assert.equal(ok.status, 0, ok.out);
-  for (const amount of ['0', '-1', '1.5', '0x10', String(100n * 10n ** 18n + 1n)]) {
+  for (const amount of ['0', '-1', '1.5', '0x10', String(1n << 128n)]) {
     assert.notEqual((await f.burn({}, amount)).status, 0);
   }
+  // Round 6: caps removed, so an amount above the old 100 BBC limit is accepted.
+  assert.equal((await f.burn({}, String(100n * 10n ** 18n + 1n))).status, 0);
   assert.notEqual((await f.burn({}, '1000', [], { evm_chain_id: 8453 })).status, 0);
   assert.notEqual((await f.burn({}, '1000', [], { bbc_chain_id: 3149922305 })).status, 0);
   assert.notEqual((await f.burn({}, '1000', [], { bbc_genesis_id: 'ef'.repeat(32) })).status, 0);

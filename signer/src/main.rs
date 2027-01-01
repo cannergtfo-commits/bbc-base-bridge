@@ -23,7 +23,8 @@
 //! writable by group/other (mode 0600 or stricter) on Unix.
 //!
 //! Machine-readable stdout lines for the relayer (RELEASE_CMD):
-//! `txid <hex>` (signed txid, printed before broadcast), `valid_until <height>`,
+//! `txid <hex>` (printed only immediately before a broadcast is attempted), `valid_until <height>`,
+//! `broadcast none` (this invocation did not broadcast; the relayer may retry next loop),
 //! `release_status confirmed|already_released|pending|failed|dry_run|rejected`.
 //!
 //! Secrets are read from files only, never from argv, and are never printed. Output is the
@@ -309,6 +310,15 @@ fn parse_call(arg: &str) -> Result<Call, &'static str> {
         }),
         "unpause" => Ok(Call {
             entry: "unpause",
+            args: vec![],
+        }),
+        // Round 6: one-way wind-down vote (stops new locks, releases keep working).
+        "enter_wind_down" => Ok(Call {
+            entry: "enter_wind_down",
+            args: vec![],
+        }),
+        "cancel_wind_down_vote" => Ok(Call {
+            entry: "cancel_wind_down_vote",
             args: vec![],
         }),
         payload => {
@@ -686,6 +696,84 @@ fn burn_released(
     }
 }
 
+/// Round 3: decision right before broadcasting a release vote.
+#[derive(Debug, PartialEq, Eq)]
+enum PreBroadcast {
+    /// The burn is not released at the current tip: broadcast.
+    Send,
+    /// A confirmed VaultReleased exists for this burn: nothing to send.
+    AlreadyReleased,
+    /// The view says released, but not with 120 confirmations yet: do not send, retry later.
+    ReleasedUnconfirmed,
+}
+
+/// Round 3: re-check `released(burn_id)` via bbc_call immediately before broadcasting a
+/// release vote, so a vote that lost the race to another operator's release is not sent
+/// only to revert on chain. The view reads the current tip, so a positive view is only
+/// reported as already released when the existing confirmed check (120 confirmations,
+/// CW2-1 tip-stable) agrees. A view error fails closed: nothing is broadcast.
+fn prebroadcast_release_check(
+    url: &str,
+    vault: &str,
+    burn_id_hex: &str,
+    min_confs: u64,
+) -> Result<PreBroadcast, String> {
+    match released_view(url, vault, burn_id_hex) {
+        Ok(false) => Ok(PreBroadcast::Send),
+        Ok(true) => {
+            let best = read_tip(url)?.height;
+            match burn_released(url, vault, burn_id_hex, best, min_confs)? {
+                Released::Yes => Ok(PreBroadcast::AlreadyReleased),
+                Released::No | Released::Unknown => Ok(PreBroadcast::ReleasedUnconfirmed),
+            }
+        }
+        Err(ViewError::Unavailable(e) | ViewError::Malformed(e)) => {
+            Err(format!("released view before broadcast failed: {e}"))
+        }
+    }
+}
+
+enum SendError {
+    AlreadyReleased,
+    Unsent(i32, String),
+    Broadcast(String),
+}
+
+/// Round 3: re-check released(burn_id) immediately before broadcasting a release vote.
+/// R3-S1: tracking lines are printed only after that check passes, right before the broadcast.
+fn prebroadcast_send(
+    url: &str,
+    vault: &str,
+    (entry, burn_id_hex): (&str, &str),
+    min_confs: u64,
+    (txid, valid_until): (&str, u64),
+    out: &mut dyn Write,
+    broadcast: impl FnOnce() -> Result<Value, String>,
+) -> Result<(), SendError> {
+    let output = |result: std::io::Result<()>| {
+        result.map_err(|e| SendError::Unsent(4, format!("cannot write signer output: {e}")))
+    };
+    if entry == "release" {
+        match prebroadcast_release_check(url, vault, burn_id_hex, min_confs) {
+            Ok(PreBroadcast::Send) => {}
+            Ok(PreBroadcast::AlreadyReleased) => return Err(SendError::AlreadyReleased),
+            Ok(PreBroadcast::ReleasedUnconfirmed) => {
+                output(writeln!(out, "broadcast none\nrelease_status pending"))?;
+                return Err(SendError::Unsent(
+                    EXIT_PENDING,
+                    "released view is positive but no confirmed VaultReleased yet; not broadcasting, retry later".into(),
+                ));
+            }
+            Err(e) => {
+                output(writeln!(out, "broadcast none\nrelease_status pending"))?;
+                return Err(SendError::Unsent(4, format!("not broadcasting: {e}")));
+            }
+        }
+    }
+    output(writeln!(out, "txid {txid}\nvalid_until {valid_until}").and_then(|()| out.flush()))?;
+    broadcast().map(|_| ()).map_err(SendError::Broadcast)
+}
+
 enum Outcome {
     Confirmed,
     AlreadyReleased,
@@ -729,7 +817,7 @@ fn check_tx(
 /// like pause/unpause, needs `--yes`. The plain `<payload>` form stays available to the
 /// relayer. Returns (call, manual).
 fn parse_args(argv: &[String]) -> Result<(Call, bool), (i32, String)> {
-    let usage = "usage: bbc-bridge-signer <release-payload-hex> | --manual <release-payload-hex> --yes | pause --yes | unpause --yes";
+    let usage = "usage: bbc-bridge-signer <release-payload-hex> | --manual <release-payload-hex> --yes | pause --yes | unpause --yes | enter_wind_down --yes | cancel_wind_down_vote --yes";
     let bad = || (2, usage.to_string());
     let mut yes = false;
     let mut manual = false;
@@ -756,9 +844,8 @@ fn parse_args(argv: &[String]) -> Result<(Call, bool), (i32, String)> {
             .and_then(|b| <[u8; 16]>::try_from(b).ok())
             .map(u128::from_le_bytes)
             .unwrap_or(0);
-        if amount > 100 * 1_000_000_000_000_000_000 {
-            return Err((2, "manual release amount exceeds 100 BBC".into()));
-        }
+        // Round 6: no per-transaction cap on manual releases (user decision). amount > 0 is
+        // already checked by parse_call.
         eprintln!(
             "manual release: burn_id {} recipient {} amount_base_units {}",
             hex::encode(call.args.get(..32).unwrap_or(&[])),
@@ -770,6 +857,35 @@ fn parse_args(argv: &[String]) -> Result<(Call, bool), (i32, String)> {
         return Err((EXIT_NEEDS_YES, format!("manual {} needs --yes", call.entry)));
     }
     Ok((call, manual))
+}
+
+/// R5-6: the address derived from the decrypted keystore must equal EXPECTED_OPERATOR_ADDRESS.
+/// Required on every path (release, manual release, pause and unpause). Returns the
+/// normalised expected address, or an error. Never includes key material.
+fn check_expected_operator(
+    expected: Option<&str>,
+    derived: &Address,
+    network: Network,
+) -> Result<String, String> {
+    let raw = expected.map(str::trim).unwrap_or("");
+    if raw.is_empty() {
+        return Err(
+            "EXPECTED_OPERATOR_ADDRESS is required (the BBC address of this operator's keystore); refusing to sign"
+                .into(),
+        );
+    }
+    let want = Address::decode(&raw.to_ascii_lowercase(), network).map_err(|_| {
+        "EXPECTED_OPERATOR_ADDRESS is not a valid address for BBC_NETWORK; refusing to sign"
+            .to_string()
+    })?;
+    if want != *derived {
+        return Err(format!(
+            "keystore address {} does not match EXPECTED_OPERATOR_ADDRESS {}; refusing to sign",
+            derived.encode(network),
+            want.encode(network)
+        ));
+    }
+    Ok(want.encode(network))
 }
 
 fn main() {
@@ -816,6 +932,11 @@ fn main() {
 
     let kp = load_key();
     let me = sign::address(&kp);
+    // R5-6: bind the key that signs to the operator address the wrapper expects, before any
+    // RPC call, signature or broadcast.
+    let expected_operator = std::env::var("EXPECTED_OPERATOR_ADDRESS").ok();
+    check_expected_operator(expected_operator.as_deref(), &me, network)
+        .unwrap_or_else(|e| fail(2, &e));
     println!("operator {}", me.encode(network));
 
     let info = rpc(&url, "bbc_chainInfo", json!({})).unwrap_or_else(|e| fail(4, &e));
@@ -894,9 +1015,6 @@ fn main() {
     let signed =
         sign::sign(&kp, body, &genesis, include_pk).unwrap_or_else(|_| fail(2, "signing failed"));
     let raw = hex::encode(signed.to_canonical_bytes());
-    println!("txid {txid}");
-    println!("valid_until {valid_until}");
-
     let sim = rpc(&url, "bbc_simulate", json!({"tx": raw})).unwrap_or_else(|e| fail(4, &e));
     let ok = sim.get("ok").and_then(Value::as_bool).unwrap_or(false);
     let status = sim.get("status").and_then(Value::as_str).unwrap_or("");
@@ -917,6 +1035,7 @@ fn main() {
                     return;
                 }
                 Released::No | Released::Unknown => {
+                    println!("broadcast none");
                     println!("release_status pending");
                     fail(
                         EXIT_PENDING,
@@ -946,16 +1065,35 @@ fn main() {
     if dry_run {
         println!("release_status dry_run");
         println!(
-            "dry run ok: {} txid {txid} storage_deposit {needed} (nothing sent)",
+            "dry run ok: {} storage_deposit {needed} (nothing sent)",
             call.entry
         );
         // H-1: a dry run must never look like a completed release to the relayer.
         exit(EXIT_DRY_RUN);
     }
-    if let Err(e) = rpc(&url, "bbc_sendRawTransaction", json!({"tx": raw})) {
-        // The node may have accepted it anyway; report pending so the caller tracks txid.
-        println!("release_status pending");
-        fail(EXIT_PENDING, &format!("broadcast failed: {e}"));
+    // R3-S1: txid and valid_until are printed only when a broadcast is attempted.
+    let sent = prebroadcast_send(
+        &url,
+        &vault_str,
+        (call.entry, burn_id_hex.as_str()),
+        min_confs,
+        (&txid, valid_until),
+        &mut std::io::stdout().lock(),
+        || rpc(&url, "bbc_sendRawTransaction", json!({"tx": raw})),
+    );
+    match sent {
+        Ok(()) => {}
+        Err(SendError::AlreadyReleased) => {
+            println!("release_status already_released");
+            println!("already released (confirmed VaultReleased); nothing to do");
+            return;
+        }
+        Err(SendError::Unsent(code, message)) => fail(code, &message),
+        Err(SendError::Broadcast(e)) => {
+            // The node may have accepted it anyway; report pending so the caller tracks txid.
+            println!("release_status pending");
+            fail(EXIT_PENDING, &format!("broadcast failed: {e}"));
+        }
     }
     println!("sent {} txid {txid}", call.entry);
 
@@ -1020,6 +1158,12 @@ mod tests {
         assert_eq!(c.args, p);
         assert_eq!(parse_call("pause").unwrap().entry, "pause");
         assert_eq!(parse_call("unpause").unwrap().entry, "unpause");
+        assert!(parse_args(&["cancel_wind_down_vote".to_string()]).is_err());
+        let (cancel, manual) =
+            parse_args(&["cancel_wind_down_vote".to_string(), "--yes".to_string()]).unwrap();
+        assert_eq!(cancel.entry, "cancel_wind_down_vote");
+        assert!(cancel.args.is_empty());
+        assert!(!manual);
     }
 
     #[test]
@@ -1372,9 +1516,12 @@ mod tests {
                 .0,
             2
         );
-        let too_much = manual_payload(100 * 1_000_000_000_000_000_000 + 1);
+        // Round 6: the 100 BBC manual-release cap is removed; a large amount is accepted.
+        let large = manual_payload(100 * 1_000_000_000_000_000_000 + 1);
+        assert!(parse_args(&args(&["--manual", &large, "--yes"])).is_ok());
+        let zero = manual_payload(0);
         assert_eq!(
-            parse_args(&args(&["--manual", &too_much, "--yes"]))
+            parse_args(&args(&["--manual", &zero, "--yes"]))
                 .err()
                 .unwrap()
                 .0,
@@ -1645,5 +1792,124 @@ mod tests {
             _ => ok(json!({"items": [], "next_cursor": null})),
         });
         assert!(burn_released(&n.url, "bbc1vault", &burn, 50_000, 120).is_err());
+    }
+    #[test]
+    fn r3_prebroadcast_recheck_skips_released_burn() {
+        let burn = "aa".repeat(32);
+        let run = |n: &FakeNode| prebroadcast_release_check(&n.url, "bbc1vault", &burn, 120);
+
+        // Not released: broadcast.
+        let n = chain_with_release(None, None);
+        assert_eq!(run(&n).unwrap(), PreBroadcast::Send);
+
+        // Released deep (log at height 3, tip 50,000): already released, do not broadcast.
+        let n = chain_with_release(Some(3), None);
+        assert_eq!(run(&n).unwrap(), PreBroadcast::AlreadyReleased);
+
+        // Released, but only 2 confirmations deep: do not broadcast, stay pending.
+        let n = chain_with_release(Some(50_000 - 1), None);
+        assert_eq!(run(&n).unwrap(), PreBroadcast::ReleasedUnconfirmed);
+
+        // View unavailable or malformed: error, so the caller does not broadcast.
+        for legacy in ["bad-entry", "transport", "malformed"] {
+            let n = chain_with_release(None, Some(legacy));
+            assert!(run(&n).is_err(), "{legacy}");
+        }
+    }
+
+    #[test]
+    fn r3s1_shallow_release_prints_no_txid_and_reorg_out_then_broadcasts() {
+        let c = dyn_chain(true, Some(49_998));
+        let n = dyn_node(c.clone(), |_, _, _| {});
+        let burn = "aa".repeat(32);
+        let txid = "bb".repeat(32);
+        let broadcasts = std::cell::Cell::new(0);
+        let run = |ambiguous: bool| {
+            let mut out = Vec::new();
+            let result = prebroadcast_send(
+                &n.url,
+                "bbc1vault",
+                ("release", &burn),
+                120,
+                (&txid, 50_500),
+                &mut out,
+                || {
+                    broadcasts.set(broadcasts.get() + 1);
+                    if ambiguous {
+                        Err("broadcast response lost".into())
+                    } else {
+                        Ok(json!({}))
+                    }
+                },
+            );
+            (result, String::from_utf8(out).unwrap())
+        };
+
+        // Shallow release: exit 5 without txid or valid_until, and no broadcast.
+        let (result, out) = run(false);
+        assert!(matches!(result, Err(SendError::Unsent(EXIT_PENDING, _))));
+        assert_eq!(out, "broadcast none\nrelease_status pending\n");
+        assert_eq!(broadcasts.get(), 0);
+
+        // A deep release: already released, still nothing identifying a transaction.
+        c.lock().unwrap().log_at = Some(10);
+        let (result, out) = run(false);
+        assert!(matches!(result, Err(SendError::AlreadyReleased)));
+        assert_eq!(out, "");
+        assert_eq!(broadcasts.get(), 0);
+
+        // The shallow release disappears in a reorg: the next run broadcasts.
+        {
+            let mut c = c.lock().unwrap();
+            c.released = false;
+            c.log_at = None;
+            c.id_salt = 1;
+        }
+        let (result, out) = run(false);
+        assert!(result.is_ok());
+        assert_eq!(out, format!("txid {txid}\nvalid_until 50500\n"));
+        assert_eq!(broadcasts.get(), 1);
+
+        // An ambiguous broadcast error keeps the tracking lines.
+        let (result, out) = run(true);
+        assert!(matches!(result, Err(SendError::Broadcast(_))));
+        assert_eq!(out, format!("txid {txid}\nvalid_until 50500\n"));
+    }
+
+    #[test]
+    fn r5_6_expected_operator_address_must_match_derived_key() {
+        let kp = MlDsa65Keypair::from_secret_seed(&bbc_crypto::secret::SecretSeed::from_bytes(
+            [9u8; 32],
+        ));
+        let me = sign::address(&kp);
+        let other = sign::address(&MlDsa65Keypair::from_secret_seed(
+            &bbc_crypto::secret::SecretSeed::from_bytes([10u8; 32]),
+        ));
+        let mine = me.encode(Network::Regtest);
+        assert_eq!(
+            check_expected_operator(Some(&mine), &me, Network::Regtest).unwrap(),
+            mine
+        );
+        // Uppercase input is normalised.
+        assert!(
+            check_expected_operator(Some(&mine.to_ascii_uppercase()), &me, Network::Regtest)
+                .is_ok()
+        );
+        for unset in [None, Some(""), Some("   ")] {
+            let e = check_expected_operator(unset, &me, Network::Regtest).unwrap_err();
+            assert!(e.contains("EXPECTED_OPERATOR_ADDRESS is required"), "{e}");
+        }
+        let e =
+            check_expected_operator(Some(&other.encode(Network::Regtest)), &me, Network::Regtest)
+                .unwrap_err();
+        assert!(
+            e.contains("does not match EXPECTED_OPERATOR_ADDRESS"),
+            "{e}"
+        );
+        // A mainnet-prefixed address is not valid on regtest.
+        let e = check_expected_operator(Some(&me.encode(Network::Mainnet)), &me, Network::Regtest)
+            .unwrap_err();
+        assert!(e.contains("not a valid address"), "{e}");
+        assert!(check_expected_operator(Some("not-an-address"), &me, Network::Regtest).is_err());
     }
 }

@@ -6,10 +6,12 @@
 //      EVM_RPC (Base RPC), EVM_CHAIN_ID (required, e.g. 84532), TOKEN (WrappedBBC address),
 //      BBC_CHAIN_ID (default 3149922305), BBC_GENESIS_ID (default mainnet genesis;
 //      required for any other BBC chain id).
-// The vault code hash must equal scripts/expected/vault.txt.
+// The vault code hash must equal the entry for (BBC_CHAIN_ID, EVM_CHAIN_ID) in
+// scripts/expected/vault-pins.json (INT2-2).
 // Exit codes: 0 solvent, 1 insolvent (totalSupply > vault balance), 2 error/misconfiguration.
 import fs from 'node:fs';
 import { decodeBbcAddress } from '../relayer/bech32m.mjs';
+import { pinnedVaultCodeHash } from './vault-pin.mjs';
 
 const env = process.env;
 const BBC_RPC = env.BBC_RPC || 'http://127.0.0.1:8645/rpc';
@@ -34,14 +36,6 @@ async function post(url, body) {
 }
 const bbc = (method, params = {}) => post(BBC_RPC, { jsonrpc: '2.0', id: 1, method, params });
 const evm = (method, params = []) => post(env.EVM_RPC, { jsonrpc: '2.0', id: 1, method, params });
-
-function pinnedVaultCodeHash() {
-  const text = fs.readFileSync(new URL('./expected/vault.txt', import.meta.url), 'utf8');
-  const matches = text.split(/\r?\n/).filter((l) => l.startsWith('code_hash '));
-  const hash = matches.length === 1 ? matches[0].slice('code_hash '.length).trim().toLowerCase() : '';
-  if (!/^[0-9a-f]{64}$/.test(hash)) throw new Error('scripts/expected/vault.txt has no valid code_hash');
-  return hash;
-}
 
 function decimalEnv(name, fallback) {
   const raw = env[name] || fallback;
@@ -77,7 +71,7 @@ async function main() {
   if (env.VAULT_HEX && env.VAULT_HEX.toLowerCase() !== decoded.hex) {
     throw new Error('VAULT bech32m payload does not match VAULT_HEX');
   }
-  const pinnedCodeHash = pinnedVaultCodeHash();
+  const pinnedCodeHash = pinnedVaultCodeHash(chainId, genesis, evmChainId);
 
   const actualEvmChain = await evm('eth_chainId');
   if (typeof actualEvmChain !== 'string' || !/^0x[0-9a-fA-F]+$/.test(actualEvmChain)

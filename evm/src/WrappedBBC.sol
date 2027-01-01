@@ -6,6 +6,7 @@ import {AccessControl} from "@openzeppelin/contracts/access/AccessControl.sol";
 import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+import {RateLimiter} from "@openzeppelin/contracts/utils/RateLimiter.sol";
 import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 
 /// @title WrappedBBC
@@ -14,8 +15,10 @@ import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 ///
 /// Trust model:
 /// - Trusted M-of-N (2-of-3) lock-and-mint bridge. Any `threshold` distinct active operators
-///   can co-sign an EIP-712 claim to mint wBBC within per-claim and daily caps.
-/// - `PAUSER_ROLE` (held by an emergency guardian and admin) can only pause mints and burns.
+///   can co-sign an EIP-712 claim to mint wBBC.
+/// - `PAUSER_ROLE` (held by an emergency guardian and admin) can pause mints and burns, and can
+///   enable or tighten the emergency rate limits and enter wind-down. Loosening or disabling those limits
+///   or raising the wind-down cutoff requires the admin. Wind-down cannot be exited.
 /// - `DEFAULT_ADMIN_ROLE` (intended to be an OpenZeppelin TimelockController owned by a Safe
 ///   multisig) can unpause, rotate/add/remove operators, and update `threshold`.
 /// - Non-upgradeable. Rotated/removed operator keys are permanently revoked (A -> B -> A blocked).
@@ -39,16 +42,6 @@ contract WrappedBBC is ERC20, EIP712, Pausable, ReentrancyGuard, AccessControl {
     /// @notice Maximum operators allowed (bounds signature-verification loop gas).
     uint256 public constant MAX_OPERATORS = 15;
 
-    /// @notice Per-claim mint cap; matches the BBC vault's MAX_LOCK (100 BBC).
-    uint256 public constant MAX_CLAIM = 100 ether;
-
-    /// @notice Per-burn redeem cap; matches the BBC vault's MAX_RELEASE (100 BBC).
-    uint256 public constant MAX_BURN = 100 ether;
-
-    /// @notice Daily mint cap (UTC day bucket); matches the BBC vault's DAILY_RELEASE_LIMIT (1,000 BBC).
-    /// @dev Discrete 24h UTC day bucket: up to 2x DAILY_MINT_LIMIT is possible across a midnight boundary.
-    uint256 public constant DAILY_MINT_LIMIT = 1_000 ether;
-
     /// @notice BBC chain id bound into every claim digest (0xBBC00001 = 3149922305 on mainnet).
     uint32 public immutable bbcChainId;
 
@@ -70,8 +63,18 @@ contract WrappedBBC is ERC20, EIP712, Pausable, ReentrancyGuard, AccessControl {
     /// @notice Replay protection keyed on `keccak256(abi.encode(bbcTxId, bbcEventIndex))`.
     mapping(bytes32 => bool) public claimed;
 
-    /// @notice Cumulative amount minted on each UTC day (`block.timestamp / 1 days`).
-    mapping(uint256 => uint256) public mintedOnDay;
+    using RateLimiter for RateLimiter.RefillingBucket;
+
+    /// @notice Emergency limits refill fully over 24 hours. A limit of 0 means off.
+    uint48 public constant EMERGENCY_WINDOW = 1 days;
+    RateLimiter.RefillingBucket private _mintLimiter;
+    RateLimiter.RefillingBucket private _burnLimiter;
+
+    /// @notice Whether the bridge is winding down.
+    bool public windDown;
+    /// @notice During wind-down, claims are valid only for lock nonces below this value.
+    /// @dev This is the BBC vault's total number of accepted locks, i.e. its next lock nonce.
+    uint256 public windDownCutoffNonce;
 
     /// @notice Monotonic counter for burn-to-BBC events.
     uint256 public burnNonce;
@@ -96,12 +99,19 @@ contract WrappedBBC is ERC20, EIP712, Pausable, ReentrancyGuard, AccessControl {
     );
 
     event Burned(
-        uint256 indexed burnNonce,
-        bytes32 indexed burnId,
-        address indexed from,
-        bytes32 bbcTo,
-        uint256 amount
+        uint256 indexed burnNonce, bytes32 indexed burnId, address indexed from, bytes32 bbcTo, uint256 amount
     );
+
+    event EmergencyLimitsUpdated(
+        uint208 indexed oldMintLimit,
+        uint208 indexed oldBurnLimit,
+        uint208 newMintLimit,
+        uint208 newBurnLimit,
+        address caller
+    );
+
+    event WindDownEntered(address indexed caller, uint256 cutoffNonce);
+    event WindDownCutoffRaised(address indexed caller, uint256 oldCutoffNonce, uint256 newCutoffNonce);
 
     event OperatorAdded(address indexed operator);
     event OperatorRemoved(address indexed operator);
@@ -123,7 +133,12 @@ contract WrappedBBC is ERC20, EIP712, Pausable, ReentrancyGuard, AccessControl {
     error OperatorNotActive(address operator);
     error OperatorPermanentlyRevoked(address operator);
     error AlreadyClaimed(bytes32 claimId);
-    error DailyMintLimitExceeded();
+    error LooseningNotAllowed();
+    error AlreadyInWindDown();
+    error NotInWindDown();
+    error InvalidWindDownCutoff();
+    error WindDownCutoffNotRaised();
+    error WindDownClaimRejected(uint64 lockNonce, uint256 cutoffNonce);
     error InvalidSignatureCount();
     error UnorderedOrDuplicateSigner(address signer);
     error InvalidSigner(address signer);
@@ -140,7 +155,7 @@ contract WrappedBBC is ERC20, EIP712, Pausable, ReentrancyGuard, AccessControl {
     /// @param initialOperators Distinct non-zero initial operator addresses.
     /// @param initialThreshold Required signature count (>= 2 and <= initialOperators.length).
     /// @param admin_ Address granted DEFAULT_ADMIN_ROLE and PAUSER_ROLE (Safe + TimelockController in prod).
-    /// @param guardian_ Address granted PAUSER_ROLE only (emergency pause).
+    /// @param guardian_ Address granted PAUSER_ROLE only (emergency pause and rate limiting).
     constructor(
         string memory name_,
         string memory symbol_,
@@ -192,13 +207,11 @@ contract WrappedBBC is ERC20, EIP712, Pausable, ReentrancyGuard, AccessControl {
     }
 
     /// @notice Computes the EIP-712 digest that operators sign for a claim.
-    function claimDigest(
-        bytes32 bbcTxId,
-        uint32 bbcEventIndex,
-        uint64 lockNonce,
-        address to,
-        uint256 amount
-    ) public view returns (bytes32) {
+    function claimDigest(bytes32 bbcTxId, uint32 bbcEventIndex, uint64 lockNonce, address to, uint256 amount)
+        public
+        view
+        returns (bytes32)
+    {
         bytes32 structHash = keccak256(
             abi.encode(CLAIM_TYPEHASH, bbcChainId, bbcVault, bbcTxId, bbcEventIndex, lockNonce, to, amount)
         );
@@ -232,17 +245,16 @@ contract WrappedBBC is ERC20, EIP712, Pausable, ReentrancyGuard, AccessControl {
     ) external nonReentrant whenNotPaused {
         if (bbcTxId == bytes32(0)) revert ZeroTxId();
         if (to == address(0) || to == address(this)) revert InvalidRecipient();
-        if (amount == 0 || amount > MAX_CLAIM) revert InvalidAmount();
+        if (amount == 0) revert InvalidAmount();
+        if (windDown && lockNonce >= windDownCutoffNonce) {
+            revert WindDownClaimRejected(lockNonce, windDownCutoffNonce);
+        }
 
         uint256 sigLen = sigs.length;
         if (sigLen != threshold) revert InvalidSignatureCount();
 
         bytes32 claimId = computeClaimId(bbcTxId, bbcEventIndex);
         if (claimed[claimId]) revert AlreadyClaimed(claimId);
-
-        uint256 day = block.timestamp / 1 days;
-        uint256 nextDayTotal = mintedOnDay[day] + amount;
-        if (nextDayTotal > DAILY_MINT_LIMIT) revert DailyMintLimitExceeded();
 
         bytes32 digest = claimDigest(bbcTxId, bbcEventIndex, lockNonce, to, amount);
         address lastSigner = address(0);
@@ -257,7 +269,7 @@ contract WrappedBBC is ERC20, EIP712, Pausable, ReentrancyGuard, AccessControl {
 
         // Effects before mint
         claimed[claimId] = true;
-        mintedOnDay[day] = nextDayTotal;
+        _consumeEmergencyLimit(_mintLimiter, amount);
         totalMinted += amount;
 
         emit Claimed(claimId, bbcTxId, bbcEventIndex, lockNonce, to, amount);
@@ -266,10 +278,12 @@ contract WrappedBBC is ERC20, EIP712, Pausable, ReentrancyGuard, AccessControl {
 
     /// @notice Burns wBBC from `msg.sender` and emits a `Burned` event for BBC vault release.
     /// @param bbcTo 32-byte recipient address on BBC (must be non-zero and not `bbcVault`).
-    /// @param amount Amount of wBBC to burn in 18-decimal base units (0 < amount <= MAX_BURN).
+    /// @param amount Amount of wBBC to burn in 18-decimal base units (amount > 0).
     function burnToBBC(bytes32 bbcTo, uint256 amount) external nonReentrant whenNotPaused {
         if (bbcTo == bytes32(0) || bbcTo == bbcVault) revert InvalidRecipient();
-        if (amount == 0 || amount > MAX_BURN) revert InvalidAmount();
+        // BBC vault release amounts are encoded as u128; a larger burn could never be released.
+        if (amount == 0 || amount > type(uint128).max) revert InvalidAmount();
+        if (!windDown) _consumeEmergencyLimit(_burnLimiter, amount);
 
         uint256 nonce = burnNonce;
         burnNonce = nonce + 1;
@@ -296,6 +310,101 @@ contract WrappedBBC is ERC20, EIP712, Pausable, ReentrancyGuard, AccessControl {
     /// @notice Resumes `claim` and `burnToBBC`. Callable only by `DEFAULT_ADMIN_ROLE` (timelocked multisig).
     function unpause() external onlyRole(DEFAULT_ADMIN_ROLE) {
         _unpause();
+    }
+
+    // -------------------------------------------------------------------------
+    // Wind-down
+    // -------------------------------------------------------------------------
+
+    /// @notice Guardian or timelock stops claims for new BBC locks.
+    /// @param cutoffNonce BBC vault's next lock nonce after it has stopped accepting locks.
+    ///        Claims with lockNonce <= cutoffNonce - 1 remain valid. Zero means no lock is eligible.
+    /// @dev Allowed while paused. The BBC vault must stop taking locks first to avoid stranding funds.
+    ///      Repeated entry reverts, so neither the guardian nor anyone else can overwrite the cutoff here.
+    function enterWindDown(uint256 cutoffNonce) external onlyRole(PAUSER_ROLE) {
+        if (windDown) revert AlreadyInWindDown();
+        if (cutoffNonce > uint256(type(uint64).max) + 1) revert InvalidWindDownCutoff();
+        windDown = true;
+        windDownCutoffNonce = cutoffNonce;
+        emit WindDownEntered(_msgSender(), cutoffNonce);
+    }
+
+    /// @notice Timelock-only correction that raises the cutoff, for example to honor locks that were omitted.
+    /// @dev Wind-down is permanent on Base, matching the BBC vault. There is no exit function.
+    ///      The caller must ensure newCutoffNonce does not exceed the finalized BBC vault cutoff.
+    function raiseCutoff(uint256 newCutoffNonce) external onlyRole(DEFAULT_ADMIN_ROLE) {
+        if (!windDown) revert NotInWindDown();
+        if (newCutoffNonce > uint256(type(uint64).max) + 1) revert InvalidWindDownCutoff();
+        uint256 oldCutoffNonce = windDownCutoffNonce;
+        if (newCutoffNonce <= oldCutoffNonce) revert WindDownCutoffNotRaised();
+        windDownCutoffNonce = newCutoffNonce;
+        emit WindDownCutoffRaised(_msgSender(), oldCutoffNonce, newCutoffNonce);
+    }
+
+    // -------------------------------------------------------------------------
+    // Emergency rate limits (off by default)
+    // -------------------------------------------------------------------------
+
+    /// @notice Current emergency mint and burn limits. Zero means that limit is off.
+    function emergencyLimits() external view returns (uint208 mintLimit, uint208 burnLimit) {
+        return (_mintLimiter._capacity, _burnLimiter._capacity);
+    }
+
+    /// @notice Current usage and remaining allowance. Only meaningful while the corresponding limit is on.
+    function emergencyLimitState()
+        external
+        view
+        returns (uint256 mintUsed, uint256 mintAvailable, uint256 burnUsed, uint256 burnAvailable)
+    {
+        (mintUsed, mintAvailable) = _mintLimiter.state(bytes32(0));
+        (burnUsed, burnAvailable) = _burnLimiter.state(bytes32(0));
+    }
+
+    /// @notice Guardian or admin enables or lowers limits. A zero argument leaves that direction unchanged.
+    /// @dev Cannot raise or disable a limit. Use pause() to stop all claims and burns.
+    function restrictEmergencyLimits(uint208 newMintLimit, uint208 newBurnLimit) external onlyRole(PAUSER_ROLE) {
+        uint208 oldMint = _mintLimiter._capacity;
+        uint208 oldBurn = _burnLimiter._capacity;
+        uint208 mintLimit = oldMint;
+        uint208 burnLimit = oldBurn;
+        if (newMintLimit != 0) {
+            if (oldMint != 0 && newMintLimit > oldMint) revert LooseningNotAllowed();
+            mintLimit = newMintLimit;
+        }
+        if (newBurnLimit != 0) {
+            if (oldBurn != 0 && newBurnLimit > oldBurn) revert LooseningNotAllowed();
+            burnLimit = newBurnLimit;
+        }
+        _setEmergencyLimits(mintLimit, burnLimit);
+    }
+
+    /// @notice Admin-only (timelock) setting of both limits. Zero disables that direction.
+    function setEmergencyLimits(uint208 newMintLimit, uint208 newBurnLimit) external onlyRole(DEFAULT_ADMIN_ROLE) {
+        _setEmergencyLimits(newMintLimit, newBurnLimit);
+    }
+
+    function _setEmergencyLimits(uint208 mintLimit, uint208 burnLimit) private {
+        uint208 oldMint = _mintLimiter._capacity;
+        uint208 oldBurn = _burnLimiter._capacity;
+        _updateLimiter(_mintLimiter, mintLimit);
+        _updateLimiter(_burnLimiter, burnLimit);
+        emit EmergencyLimitsUpdated(oldMint, oldBurn, mintLimit, burnLimit, _msgSender());
+    }
+
+    function _updateLimiter(RateLimiter.RefillingBucket storage limiter, uint208 limit) private {
+        uint208 old = limiter._capacity;
+        if (old == limit) return;
+        if (limit == 0) {
+            limiter.reset(bytes32(0));
+            limiter.updateSettings(0, 0);
+        } else {
+            if (old != 0) limiter.sync(bytes32(0));
+            limiter.updateSettings(EMERGENCY_WINDOW, limit);
+        }
+    }
+
+    function _consumeEmergencyLimit(RateLimiter.RefillingBucket storage limiter, uint256 amount) private {
+        if (limiter._capacity != 0) limiter.consume(bytes32(0), amount);
     }
 
     /// @notice Adds a new operator. Permanently revoked keys cannot be re-added.

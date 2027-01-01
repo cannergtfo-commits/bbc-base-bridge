@@ -13,13 +13,13 @@
 | Operator | Host | OS / Supervision | Local BBC Node | Independent Base RPC Provider (`H-4`) |
 |---|---|---|---|---|
 | **Operator 1** | Cloud server (`<OPERATOR_1_HOST>`) | Linux `systemd` (`bbc-bridge-relayer.service`, non-root user `bbc-bridge`) | Loopback `127.0.0.1:8645` archive node (do **not** alter `bbc-node` or `<OTHER_COLOCATED_SERVICE>` without explicit OK) | Primary: Alchemy (Base); Fallback: `https://mainnet.base.org` |
-| **Operator 2** | <OPERATOR_2_HOST> | Windows Service / Scheduled Task (or WSL2 systemd) | Local loopback BBC node | Primary: QuickNode or Infura (Base); Fallback: `https://base.drpc.org` |
-| **Operator 3** | <OPERATOR_3_HOST> | Dedicated non-admin user service | Local loopback BBC node | Primary: `https://base-rpc.publicnode.com`; Fallback: `https://1rpc.io/base` |
+| **Operator 2** | `<OPERATOR_2_HOST>` | Windows Service / Scheduled Task (or WSL2 systemd) | Local loopback BBC node | Primary: QuickNode or Infura (Base); Fallback: `https://base.drpc.org` |
+| **Operator 3** | `<OPERATOR_3_HOST>` | Dedicated non-admin user service | Local loopback BBC node | Primary: `https://base-rpc.publicnode.com`; Fallback: `https://1rpc.io/base` |
 
 ### Mitigating Correlated 2-of-3 Failure (`H-4`)
 - **Independent Base RPCs:** Each operator uses a different primary Base RPC provider so a single compromised/stale RPC cannot spoof finalized `Burned` events to 2 operators simultaneously.
-- **Host & Credential Isolation:** Distinct OS accounts, no shared SSH keys between <OPERATOR_2_HOST>, <OPERATOR_3_HOST>, and cloud server, and no shared synced folders (OneDrive/Dropbox/git) containing keys or `state.json`.
-- **Honest Trust-Model Disclosure:** Because <OPERATOR_2_HOST> and <OPERATOR_3_HOST> share a home LAN and all three hosts are user-operated, this is a **single-owner 2-of-3** deployment at launch. Public UI/docs must state this plainly; bringing on 1–2 independent external co-signers is recommended before raising caps above beta levels.
+- **Host & Credential Isolation:** Distinct OS accounts, no shared SSH keys between the three operator hosts, and no shared synced folders (OneDrive/Dropbox/git) containing keys or `state.json`.
+- **Honest Trust-Model Disclosure:** Because two operator hosts share a local network and all three hosts are user-operated, this is a **single-owner 2-of-3** deployment at launch. Public UI/docs must state this plainly; bringing on 1–2 independent external co-signers is recommended before raising caps above beta levels.
 
 ---
 
@@ -79,7 +79,8 @@ Rather than exposing operator hosts directly to the public internet, each operat
   4. **Verify & unpause:** Confirm `totalSupply() <= vaultBBCBalance`, then execute `unpause()` via timelocked Safe.
 
 ### Scenario C: Two Operator Hosts Compromised (2 of 3 keys stolen)
-- **Damage ceiling:** Bounded by `MAX_CLAIM = 100 BBC`, `DAILY_MINT_LIMIT = 1,000 BBC/day` (up to 2x across UTC midnight), `MAX_RELEASE = 100 BBC`, `DAILY_RELEASE_LIMIT = 1,000 BBC/day`.
+- **Wind-down:** Enter wind-down on the BBC vault first and wait for finality. Read `wind_down()` and confirm it is active. The guardian or timelock then calls `enterWindDown(cutoffNonce)` with the vault's `cutoff_nonce`. Only claims with `lockNonce < cutoffNonce` mint during wind-down. The guardian cannot change an existing cutoff; only the timelock can raise it with raiseCutoff, and never above the vault's cutoff_nonce. Wind-down is one-way on both chains; there is no exit. Burns during wind-down bypass the emergency burn limit. Pause overrides wind-down and stops both directions. Every `enterWindDown` and `raiseCutoff` call **must** use calldata from `deploy/winddown-calldata.mjs`; see [the wind-down runbook](WIND-DOWN-RUNBOOK.md), including recovery from a cutoff that is too low.
+- **Damage ceiling:** No default per-transaction or daily caps. Two compromised operator keys can mint unbacked wBBC and release the entire vault until the bridge is paused. This full-loss risk is accepted for the temporary bridge. The guardian can enable or tighten emergency rate limits on Base claims and burns; only the timelock can loosen or disable them.
 - **Response:** Guardian calls `WrappedBBC.pause()` immediately (cannot be unpaused by operators!). Freeze bridge permanently and coordinate recovery from remaining honest balances.
 
 ---
@@ -119,6 +120,29 @@ WantedBy=multi-user.target
 ### Mandatory Alerts (`M-2`)
 1. **Solvency invariant:** Page immediately if `WrappedBBC.totalSupply() > bbc_getBalance(VAULT)` (should NEVER happen).
 2. **Pause event:** Alert on any `Paused` / `Unpaused` or `VaultPaused` / `VaultUnpaused` event.
-3. **Cap usage:** Alert when `mintedOnDay[today]` exceeds 50% of `DAILY_MINT_LIMIT` (500 BBC).
+3. **Emergency limits:** Alert on every `EmergencyLimitsUpdated` event and monitor unusually large claims and burns.
 4. **Stalled relayer / missing logs:** Alert if `scannedBbc` or `scannedEvm` does not advance for > 15 min, or on any `unavailable_blocks` error.
 5. **Submitter gas floor:** Alert if submitter ETH balance on Base drops below `0.01 ETH` (when `SUBMIT_CLAIMS=1`).
+
+## Required release stagger configuration (round 5)
+
+Every relayer, including one running with releases off, requires these settings and refuses to start if any is missing or inconsistent:
+- OPERATOR_INDEX: 0, 1 or 2.
+- VAULT_OPERATORS: the three public BBC addresses, comma-separated, in the exact order of OPERATORS compiled into the deployed vault.
+- OPERATOR_BBC_ADDRESS: the public BBC address corresponding to the BBC keystore used by this relayer's release wrapper.
+
+The relayer decodes and validates these addresses and requires OPERATOR_BBC_ADDRESS to be at position OPERATOR_INDEX in VAULT_OPERATORS. Also set the same STAGGER_BLOCKS (0-5, default 3) on all three relayers.
+
+The deployed vault has no view that returns its operator list. Adding one would change the vault wasm and require a new deployment. The relayer receives only the path of RELEASE_CMD, a wrapper that sets its own BBC keystore, and it only loads its Base signing key, so it cannot derive its BBC address itself. The Base token stores operators as an unordered mapping, which can also change when operators are rotated. For these reasons the check uses pinned public configuration. The launcher must take both address settings from the reviewed deployment record, and each OPERATOR_BBC_ADDRESS must match the keystore in that operator's wrapper. The check detects inconsistent configuration; it does not prove which key the wrapper will use.
+
+## Round 6 operator checks
+
+Each release wrapper must set `EXPECTED_OPERATOR_ADDRESS` to that operator's `OPERATOR_BBC_ADDRESS`. The signer refuses to sign, exits 2, and prints no txid unless the address derived from the decrypted BBC keystore equals it. See `scripts/templates/release-wrapper.sh.template`.
+
+Before starting relayers, run `node scripts/check-vault-operators.mjs --wasm <pinned vault.wasm> --record <deployment record>` with `VAULT_OPERATORS` set. It checks the configured list against the operators compiled into the pinned wasm and against the deployment record. The vault still has no `operators()` view.
+
+The per-transaction and daily caps are removed by the user's decision. The accepted risk is that a compromise of two operator keys, or a critical bug, can drain the vault.
+
+## Planned mainnet operation
+
+The user remains the sole operator. Two hot operator keys run on separate machines; the third key is in cold storage as a manual backup. The Safe is 2-of-3, with the cold key and hardware wallets if available; owner addresses follow later. Users will most likely pay their own claim gas (`SUBMIT_CLAIMS=0`).

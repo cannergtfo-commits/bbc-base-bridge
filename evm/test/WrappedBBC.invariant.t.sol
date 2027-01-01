@@ -97,10 +97,7 @@ contract BridgeHandler is Test {
     /// @notice Simulates a finalized BBC VaultLocked event followed by an EVM claim.
     function lockAndClaim(uint256 actorSeed, uint256 amount, uint256 pairSeed) external {
         if (token.paused()) return;
-        amount = bound(amount, 1, token.MAX_CLAIM());
-
-        uint256 day = vm.getBlockTimestamp() / 1 days;
-        if (token.mintedOnDay(day) + amount > token.DAILY_MINT_LIMIT()) return;
+        amount = bound(amount, 1, uint256(1000 ether));
 
         Lock memory l;
         l.to = actors[actorSeed % actors.length];
@@ -152,7 +149,7 @@ contract BridgeHandler is Test {
     /// @notice A new lock signed by one operator plus a non-operator.
     function claimWithStrangerSignature(uint256 actorSeed, uint256 amount) external {
         if (token.paused()) return;
-        amount = bound(amount, 1, token.MAX_CLAIM());
+        amount = bound(amount, 1, uint256(1000 ether));
         address to = actors[actorSeed % actors.length];
         bytes32 txId = keccak256(abi.encode("bbc-stranger", ghostLockSeq, amount));
         bytes32 digest = token.claimDigest(txId, 0, ghostLockSeq, to, amount);
@@ -184,7 +181,7 @@ contract BridgeHandler is Test {
     /// @notice Signatures over a claim whose recipient or amount was changed afterwards.
     function claimWithTamperedFields(uint256 actorSeed, uint256 amount) external {
         if (token.paused()) return;
-        amount = bound(amount, 2, token.MAX_CLAIM());
+        amount = bound(amount, 2, uint256(1000 ether));
         address to = actors[actorSeed % actors.length];
         bytes32 txId = keccak256(abi.encode("bbc-tamper", ghostLockSeq, amount));
         bytes32 digest = token.claimDigest(txId, 0, ghostLockSeq, to, amount);
@@ -275,7 +272,7 @@ contract BridgeHandler is Test {
         uint256 bal = token.balanceOf(from);
         if (bal == 0) return;
 
-        uint256 maxBurn = bal < token.MAX_BURN() ? bal : token.MAX_BURN();
+        uint256 maxBurn = bal;
         amount = bound(amount, 1, maxBurn);
         bytes32 bbcTo = keccak256(abi.encode("bbc-addr", bbcToSeed));
         if (bbcTo == bytes32(0) || bbcTo == token.bbcVault()) bbcTo = bytes32(uint256(0xCAFE));
@@ -374,10 +371,11 @@ contract WrappedBBCInvariantTest is StdInvariant, Test {
         assertEq(sum, token.totalSupply());
     }
 
-    /// @notice Daily mint cap is never exceeded for the current day.
-    function invariant_dailyMintCapRespected() public view {
-        uint256 day = vm.getBlockTimestamp() / 1 days;
-        assertLe(token.mintedOnDay(day), token.DAILY_MINT_LIMIT());
+    /// @notice Emergency limits stay off unless guardian or admin enables them.
+    function invariant_emergencyLimitsDefaultOff() public view {
+        (uint208 mintLimit, uint208 burnLimit) = token.emergencyLimits();
+        assertEq(mintLimit, 0);
+        assertEq(burnLimit, 0);
     }
 
     /// @notice Operator threshold invariant always holds.

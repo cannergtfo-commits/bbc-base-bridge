@@ -12,7 +12,7 @@
 |---|---|---|
 | 1 | `SUBMIT_CLAIMS=0`; users claim through `web/index.html` or a script | Every e2e script requires explicit `SUBMIT_CLAIMS=0`. BR1-1 (3 signatures) is also fixed. |
 | 2 | `BBC_CHAIN_ID` explicit (regtest `3149922307`) and `BBC_GENESIS_ID` set on every relayer | Relayer refuses to start without both, and fails closed if the node omits or mismatches `chain_id` / `genesis_id` (BR1-2). Deploy script requires `BBC_CHAIN_ID` and checks `bbcChainId()`. |
-| 3 | Operator EVM keys from encrypted keystores (`0600`) only | Plaintext `OPERATOR_KEY` refused unless `ALLOW_PLAINTEXT_OPERATOR_KEY=1` (local tests only). Windows ACL check (BR1-4). |
+| 3 | Operator EVM keys from encrypted keystores (`0600`) only | Plaintext `OPERATOR_KEY` refused on every chain (BR1-4). Windows ACL check (BR1-4). |
 | 4 | No `RELEASE_CMD` until the BBC-side H-1 fix passes review | `.env.example` leaves it unset; even if set, the relayer skips it unless `ENABLE_RELEASE_CMD=1`. The burn leg stops at "relayer detected the finalized burn". |
 | 5 | `DEPLOY_TIMELOCK=true` | Deploy script defaults to `true` and refuses `false` without `ALLOW_NO_TIMELOCK=1`; post-deploy check that admin is the timelock. |
 

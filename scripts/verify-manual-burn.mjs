@@ -11,6 +11,7 @@
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import { decodeBbcAddress } from '../relayer/bech32m.mjs';
+import { pinnedVaultCodeHash } from './vault-pin.mjs';
 
 const require = createRequire(new URL('../relayer/package.json', import.meta.url));
 const { parseAbi, parseAbiItem, decodeEventLog, encodeAbiParameters, keccak256, toFunctionSelector,
@@ -107,8 +108,9 @@ async function main() {
   ensure(BigInt(await readToken('bbcChainId()')) === BigInt(bbcChainId), 'token bbcChainId mismatch');
   ensure(strip(await readToken('bbcVault()')) === strip(v.hex), 'token bbcVault mismatch');
 
-  ensure(a.amount > 0n && a.amount <= 100n * 10n ** 18n,
-    'burn amount is outside (0, 100 BBC]; the vault cannot release this burn, leave it in manual_review');
+  // Round 6: caps removed. Only a positive amount that fits the vault u128 field is required.
+  ensure(a.amount > 0n && a.amount <= (1n << 128n) - 1n,
+    'burn amount is not a positive integer within u128; leave it in manual_review');
   ensure(String(a.amount) === String(rec.amount), 'amount differs from relayer record');
   ensure(strip(a.bbcTo) === strip(rec.bbcTo), 'original recipient differs from relayer record');
 
@@ -157,9 +159,8 @@ async function main() {
   ensure(info.chain_id === bbcChainId || Number(info.chain_id) === bbcChainId, 'BBC chain_id mismatch');
   ensure(strip(info.genesis_id) === genesis, 'BBC genesis_id mismatch');
   const acct = await bbc('bbc_getAccount', { address: vault });
-  const pin = fs.readFileSync(new URL('./expected/vault.txt', import.meta.url), 'utf8')
-    .match(/^code_hash ([0-9a-f]{64})$/m)?.[1];
-  ensure(pin && strip(acct.code_hash) === pin, 'VAULT code_hash mismatch');
+  const pin = pinnedVaultCodeHash(bbcChainId, genesis, evmChainId);
+  ensure(strip(acct.code_hash) === pin, 'VAULT code_hash mismatch');
   const view = await bbc('bbc_call', { address: vault, entry: 'released', args: strip(burnId), gas_limit: 1000000 });
   ensure(view?.ok === true && ['00', '01'].includes(view.output), 'cannot read vault released view');
 
